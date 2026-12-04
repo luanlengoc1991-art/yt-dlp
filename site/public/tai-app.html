@@ -3,10 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>yt-dlp Studio · Tải video & âm thanh cho Windows</title>
-<meta name="description" content="Ứng dụng Windows tải video và âm thanh từ YouTube, TikTok, Facebook, Instagram… Dán link, chọn chất lượng, tải về. Tự cập nhật.">
+<title>yt-dlp Studio · Tải video & âm thanh cho Windows & MacBook</title>
+<meta name="description" content="Ứng dụng Windows & MacBook tải video và âm thanh từ YouTube, TikTok, Vimeo, Facebook, Instagram… Dán link, chọn chất lượng, tải về. Tự cập nhật.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230ac86e'/%3E%3Cpath d='M12 5v9M8 10l4 4 4-4M7 18h10' stroke='%2304120a' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&display=swap" rel="stylesheet">
 <style>
   :root {
@@ -38,19 +39,23 @@
   .btn svg { width:18px; height:18px; }
   .btn-primary { background:var(--accent); color:var(--ink); box-shadow:0 0 0 1px rgba(126,232,92,.25), 0 12px 32px rgba(10,200,110,.35); }
   .btn-primary:hover { background:#0ab062; }
+  .btn-mac { background:linear-gradient(135deg,#15a4cf,#0ac86e); color:#04120a; box-shadow:0 0 0 1px rgba(21,164,207,.3), 0 12px 32px rgba(21,164,207,.24); }
+  .btn-mac:hover { filter:brightness(1.08); }
   .btn-ghost { background:rgba(13,19,15,.85); border:1px solid var(--line-2); color:var(--text); }
   .btn-ghost:hover { background:var(--panel-2); border-color:#3a4d3e; }
-  .btn-lg { height:56px; padding:0 28px; font-size:16px; border-radius:14px; }
+  .btn-lg { height:56px; padding:0 26px; font-size:16px; border-radius:14px; }
 
   /* Hero */
-  .hero { display:grid; grid-template-columns:1.25fr 1fr; gap:48px; align-items:end; padding:120px 0 72px; }
+  .hero { display:grid; grid-template-columns:1.25fr 1fr; gap:48px; align-items:end; padding:110px 0 72px; }
   .tag { display:inline-flex; gap:8px; align-items:center; font-size:13px; color:var(--muted); border:1px solid var(--line-2); background:rgba(13,19,15,.7); padding:6px 13px; border-radius:99px; margin-bottom:22px; }
   .tag i { width:7px; height:7px; border-radius:50%; background:var(--lime); box-shadow:0 0 10px var(--lime); }
   h1 { font-family:var(--display); font-weight:800; font-size:clamp(40px,6.2vw,78px); line-height:1.02; letter-spacing:-.045em; margin:0 0 22px; }
   h1 em { font-style:normal; color:var(--lime); }
-  .lead { color:var(--muted); font-size:18px; max-width:560px; margin:0 0 32px; }
+  .lead { color:var(--muted); font-size:18px; max-width:580px; margin:0 0 30px; }
   .ctas { display:flex; gap:12px; flex-wrap:wrap; }
-  .meta { color:var(--dim); font-size:13px; margin-top:16px; }
+  .alt-dl { color:var(--muted); font-size:13px; margin-top:12px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .alt-dl a { color:var(--lime); text-decoration:underline; text-underline-offset:3px; }
+  .meta { color:var(--dim); font-size:13px; margin-top:10px; }
   .stats { display:grid; grid-template-columns:1fr 1fr; gap:28px 24px; padding:30px 28px; border:1px solid var(--line-2); border-radius:24px; background:rgba(13,19,15,.75); backdrop-filter:blur(10px); }
   .stats b { display:block; font-family:var(--display); font-weight:800; font-size:34px; letter-spacing:-.04em; line-height:1.1; }
   .stats span { color:var(--muted); font-size:14px; }
@@ -84,6 +89,7 @@
   .f .i svg { width:19px; height:19px; }
 
   /* Cài đặt */
+  .os-title { font-family:var(--display); font-size:19px; font-weight:700; margin:24px 0 12px; color:var(--text); display:flex; align-items:center; gap:8px; }
   .steps { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; counter-reset:s; }
   .step { background:rgba(13,19,15,.82); border:1px solid var(--line); border-radius:20px; padding:24px; counter-increment:s; }
   .step::before { content:counter(s, decimal-leading-zero); display:block; font-family:var(--display); font-weight:800; font-size:30px; color:var(--lime); letter-spacing:-.03em; margin-bottom:8px; }
@@ -96,6 +102,7 @@
     background: radial-gradient(600px 260px at 50% 0%, rgba(10,200,110,.18), transparent 70%), rgba(13,19,15,.85); }
   .final h2 { margin:0 0 12px; }
   .final p { color:var(--muted); margin:0 0 26px; }
+  .final .ctas { justify-content:center; }
   footer { margin-top:64px; padding-top:24px; border-top:1px solid var(--line); color:var(--dim); font-size:13px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; }
   footer a { color:var(--muted); }
 
@@ -126,7 +133,7 @@
     </div>
     <div class="navr">
       <a class="btn btn-ghost" href="/">Dùng trên web</a>
-      <a class="btn btn-primary" href="/yt-dlp-studio.exe" download>Tải app
+      <a class="btn btn-primary" id="navDownload" href="/yt-dlp-studio.exe" download>Tải app
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg></a>
     </div>
   </nav>
@@ -135,20 +142,28 @@
     <div>
       <span class="tag"><i></i><span id="ver">Phiên bản mới nhất</span></span>
       <h1>Tải video <em>chất lượng cao</em> chỉ với một link</h1>
-      <p class="lead">Ứng dụng Windows tải video và âm thanh từ YouTube, TikTok, Facebook, Instagram, X, SoundCloud và hơn 1.800 trang khác. Chạy ngay trên máy bạn, tự cập nhật.</p>
+      <p class="lead">Ứng dụng cho <b>Windows</b> & <b>MacBook</b> tải video và âm thanh từ YouTube, TikTok, Vimeo, Facebook, Instagram, X, SoundCloud và hơn 1.800 trang khác. Chạy ngay trên máy bạn, tự cập nhật.</p>
       <div class="ctas">
-        <a class="btn btn-primary btn-lg" href="/yt-dlp-studio.exe" download>
+        <a class="btn btn-primary btn-lg js-win" href="/yt-dlp-studio.exe" download>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
-          Tải cho Windows
+          <span>Tải cho Windows</span>
         </a>
-        <a class="btn btn-ghost btn-lg" href="#cai-dat">Hướng dẫn cài</a>
+        <a class="btn btn-mac btn-lg js-mac" href="https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio-macos.dmg">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
+          <span>Tải cho MacBook (M1–M4)</span>
+        </a>
       </div>
-      <div class="meta" id="meta">Windows 10 / 11 · 64-bit · không cần cài đặt</div>
+      <div class="alt-dl">
+        <span>MacBook đời cũ chip Intel: <a class="js-mac-intel" href="https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio-macos-intel.dmg">Tải bản Mac Intel (.dmg)</a></span>
+        <span>·</span>
+        <a href="#cai-dat">Hướng dẫn mở lần đầu</a>
+      </div>
+      <div class="meta" id="meta">Windows 10 / 11 (64-bit) · macOS 11+ (Apple Silicon M1–M4 & Intel)</div>
     </div>
     <div class="stats">
       <div><b>1.800+</b><span>trang web hỗ trợ</span></div>
       <div><b>4K</b><span>video, kèm MP3 / M4A</span></div>
-      <div><b>50</b><span>video tải song song</span></div>
+      <div><b>Win + Mac</b><span>chạy mượt trên cả hai</span></div>
       <div><b>Tự động</b><span>cập nhật bản mới</span></div>
     </div>
   </section>
@@ -171,27 +186,43 @@
     <div class="f"><div class="i"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="M17 10l5-3v10l-5-3"/></svg></div><b>Video đến 4K</b><p>Chỉ hiện độ phân giải video thật sự có, kèm dung lượng ước tính. Ưu tiên MP4 mở được mọi nơi.</p></div>
     <div class="f"><div class="i"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div><b>Chỉ âm thanh</b><p>Xuất MP3 chất lượng cao, M4A hoặc định dạng gốc, có ảnh bìa và thông tin bài.</p></div>
     <div class="f"><div class="i"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg></div><b>Hàng loạt</b><p>Dán tới 500 link hoặc cả playlist, tải song song tới 50 video theo hàng chờ.</p></div>
-    <div class="f"><div class="i"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></div><b>Thư viện file</b><p>Xem, phát, đổi tên, xoá vào Thùng rác. Tìm kiếm, lọc video hay âm thanh.</p></div>
-    <div class="f"><div class="i"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h10M4 17h7"/></svg></div><b>Phụ đề</b><p>Tự lấy phụ đề tiếng Việt và tiếng Anh, nhúng thẳng vào video.</p></div>
-    <div class="f"><div class="i"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></div><b>Tự cập nhật</b><p>App tự tải bản mới ở chế độ nền. Bấm "Cập nhật ngay" hoặc mở lại app là xong.</p></div>
+    <div class="f"><div class="i"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></div><b>Thư viện file</b><p>Xem, phát, đổi tên, xoá vào Thùng rác (Windows & Finder). Tìm kiếm, lọc video hay âm thanh.</p></div>
+    <div class="f"><div class="i"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h10M4 17h7"/></svg></div><b>Phụ đề & Cookie</b><p>Tự lấy phụ đề Việt/Anh nhúng vào video; hỗ trợ cookie Chrome, Edge, Safari cho video riêng tư.</p></div>
+    <div class="f"><div class="i"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></div><b>Tự cập nhật</b><p>App tự tải bản mới ở chế độ nền hoặc bấm nút "Cập nhật phiên bản" ngay trên góc phải app.</p></div>
   </div>
 
   <h2 id="cai-dat">Cài trong <em>một phút</em></h2>
   <p class="sub">Không cần tài khoản. Video lưu thẳng vào máy bạn.</p>
+
+  <div class="os-title">Trên Windows 10 / 11</div>
   <div class="steps">
     <div class="step"><p>Bấm <b>Tải cho Windows</b>, đặt file <b>yt-dlp-studio-&lt;phiên bản&gt;.exe</b> vào một thư mục cố định (ví dụ D:\Apps).</p></div>
     <div class="step"><p>Nháy đúp để mở. Nếu Windows hiện <b>"Windows protected your PC"</b>, bấm <b>More info → Run anyway</b>.</p></div>
     <div class="step"><p>Dán link vào ô, chọn chất lượng, bấm <b>Tải xuống</b>. Xem file ở tab <b>Thư viện</b>.</p></div>
   </div>
-  <div class="note">Không cần cài thêm gì: lần đầu mở, app tự tải <b>ffmpeg</b> và <b>deno</b> (khoảng 120 MB, chỉ một lần) để tải video chất lượng cao nhất và chuyển sang MP3. Góc trên app hiện <b>ffmpeg sẵn sàng</b> là xong.</div>
+
+  <div class="os-title">Trên MacBook (Apple Silicon M1–M4 & Intel)</div>
+  <div class="steps">
+    <div class="step"><p>Bấm <b>Tải cho MacBook (.dmg)</b>, mở file <b>.dmg</b> rồi kéo biểu tượng <b>yt-dlp Studio</b> thả vào thư mục <b>Applications</b>.</p></div>
+    <div class="step"><p>Mở từ <b>Applications</b>. Nếu macOS báo chưa xác minh nhà phát triển, nháy đúp file <b>Mo App Lan Dau (Neu Mac Chan).command</b> có sẵn trong <b>.dmg</b> (hoặc Chuột phải → <b>Open</b>).</p></div>
+    <div class="step"><p>Lần đầu mở, app tự tải <b>ffmpeg</b> & <b>deno</b> cho macOS, sau đó tự cập nhật phiên bản mới ngay trong app.</p></div>
+  </div>
+
+  <div class="note">Không cần cài thêm gì trên cả Windows lẫn MacBook: lần đầu mở, app tự tải <b>ffmpeg</b> và <b>deno</b> (chỉ một lần) để ghép video 4K chất lượng cao nhất và chuyển sang MP3. Góc trên app hiện <b>ffmpeg sẵn sàng</b> là xong.</div>
 
   <section class="final">
     <h2>Sẵn sàng <em>tải video?</em></h2>
-    <p>Miễn phí, chạy trên máy bạn, tự cập nhật.</p>
-    <a class="btn btn-primary btn-lg" href="/yt-dlp-studio.exe" download>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
-      Tải cho Windows
-    </a>
+    <p>Miễn phí, chạy trên máy bạn, tự cập nhật trên cả Windows và MacBook.</p>
+    <div class="ctas">
+      <a class="btn btn-primary btn-lg js-win" href="/yt-dlp-studio.exe" download>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
+        <span>Tải cho Windows</span>
+      </a>
+      <a class="btn btn-mac btn-lg js-mac" href="https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio-macos.dmg">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
+        <span>Tải cho MacBook (M1–M4)</span>
+      </a>
+    </div>
   </section>
 
   <footer>
@@ -200,17 +231,40 @@
   </footer>
 </div>
 <script>
+const isMac = /Mac|iPhone|iPod|iPad/i.test(navigator.platform || navigator.userAgent || '');
+if (isMac) {
+  const nav = document.getElementById('navDownload');
+  if (nav) {
+    nav.href = 'https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio-macos.dmg';
+    nav.removeAttribute('download');
+    nav.firstChild.textContent = 'Tải cho Mac ';
+  }
+}
 fetch('/latest.json', { cache: 'no-store' }).then(r => r.json()).then(m => {
-  document.getElementById('ver').textContent = 'Phiên bản ' + m.version;
-  document.querySelectorAll('a[href="/yt-dlp-studio.exe"]').forEach(a => {
+  document.getElementById('ver').textContent = 'Phiên bản ' + m.version + ' · Windows & MacBook';
+  document.querySelectorAll('.js-win').forEach(a => {
     a.setAttribute('download', 'yt-dlp-studio-' + m.version + '.exe');
     a.title = 'yt-dlp-studio-' + m.version + '.exe';
+    const sp = a.querySelector('span');
+    if (sp) sp.textContent = 'Tải cho Windows (v' + m.version + ')';
   });
-  document.querySelectorAll('.ctas a[href="/yt-dlp-studio.exe"], .final a[href="/yt-dlp-studio.exe"]').forEach(a => {
-    a.lastChild.textContent = ' Tải cho Windows (v' + m.version + ')';
-  });
-  const mb = m.size ? (m.size / 1048576).toFixed(1) + ' MB · ' : '';
-  document.getElementById('meta').textContent = mb + 'Windows 10 / 11 · 64-bit · không cần cài đặt';
+  if (m.macos && m.macos.dmg_url) {
+    document.querySelectorAll('.js-mac').forEach(a => {
+      a.href = m.macos.dmg_url;
+      const sp = a.querySelector('span');
+      if (sp) sp.textContent = 'Tải cho MacBook M1–M4 (v' + m.version + ')';
+    });
+    if (isMac) {
+      const nav = document.getElementById('navDownload');
+      if (nav) nav.href = m.macos.dmg_url;
+    }
+  }
+  if (m.macos_intel && m.macos_intel.dmg_url) {
+    document.querySelectorAll('.js-mac-intel').forEach(a => { a.href = m.macos_intel.dmg_url; });
+  }
+  const winMb = m.size ? 'Win ' + (m.size / 1048576).toFixed(1) + ' MB · ' : '';
+  const macMb = m.macos && m.macos.dmg_size ? 'Mac ' + (m.macos.dmg_size / 1048576).toFixed(1) + ' MB · ' : '';
+  document.getElementById('meta').textContent = winMb + macMb + 'Windows 10/11 (64-bit) · macOS 11+ (M1–M4 & Intel)';
   if (m.date) document.getElementById('date').textContent = 'Cập nhật ' + new Date(m.date).toLocaleDateString('vi-VN');
 }).catch(() => {});
 </script>
