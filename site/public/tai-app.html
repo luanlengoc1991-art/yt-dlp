@@ -56,6 +56,13 @@
   .detect-pill { display:none; margin-top:14px; padding:10px 14px; border-radius:12px; font-size:13.5px; background:rgba(21,164,207,.1); border:1px solid rgba(21,164,207,.35); color:#cfeef8; max-width:fit-content; }
   .detect-pill.show { display:inline-flex; gap:8px; align-items:center; }
   .detect-pill b { color:#fff; }
+  .mac-quick { margin-top:14px; padding:12px 14px; border-radius:14px; background:rgba(13,19,15,.92); border:1px solid rgba(21,164,207,.38); max-width:610px; }
+  .mac-quick .mq-lbl { font-size:12.5px; color:#b9ecfb; font-weight:600; margin-bottom:7px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .mac-quick .mq-lbl span { color:var(--muted); font-weight:400; }
+  .cmd-bar { display:flex; align-items:center; gap:8px; background:#050806; border:1px solid var(--line-2); border-radius:10px; padding:7px 8px 7px 12px; }
+  .cmd-bar code { flex:1; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:13px; color:var(--lime); white-space:nowrap; overflow-x:auto; }
+  .cmd-copy { height:32px; padding:0 12px; border-radius:8px; border:1px solid rgba(126,232,92,.35); background:rgba(10,200,110,.16); color:var(--lime); font-weight:700; font-size:12.5px; cursor:pointer; font-family:inherit; white-space:nowrap; }
+  .cmd-copy:hover { background:var(--accent); color:var(--ink); }
   .alt-dl { color:var(--muted); font-size:13px; margin-top:12px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
   .alt-dl a { color:var(--lime); text-decoration:underline; text-underline-offset:3px; }
   .meta { color:var(--dim); font-size:13px; margin-top:10px; }
@@ -178,10 +185,17 @@
         </a>
       </div>
       <div class="detect-pill" id="macDetect"></div>
+      <div class="mac-quick">
+        <div class="mq-lbl">⚡ Cài nhanh cho MacBook (M1–M6 & Intel · tự mở khóa không bị Apple chặn) <span>Mở Terminal → dán lệnh:</span></div>
+        <div class="cmd-bar">
+          <code id="macCmdText">curl -fsSL https://ytdlp.luangroup.asia/mac | bash</code>
+          <button type="button" class="cmd-copy js-copy-mac" data-cmd="curl -fsSL https://ytdlp.luangroup.asia/mac | bash">Sao chép lệnh</button>
+        </div>
+      </div>
       <div class="alt-dl">
         <span>MacBook đời cũ (2020 trở về trước): <a class="js-mac-intel" href="/yt-dlp-studio-macos-intel.dmg">Tải bản Mac chip Intel (.dmg)</a></span>
         <span>·</span>
-        <a href="#chip-mac">Xem bảng chọn đúng chip MacBook ↓</a>
+        <a href="#cai-dat">Cách mở nếu Mac báo "chưa được mở" ↓</a>
       </div>
       <div class="meta" id="meta">Windows 10 / 11 (64-bit) · macOS 11 → macOS 15 / 26 (Apple Silicon M1–M6 & Intel)</div>
     </div>
@@ -290,11 +304,11 @@
     <div class="step"><p>Dán link vào ô, chọn chất lượng, bấm <b>Tải xuống</b>. Xem file ở tab <b>Thư viện</b>.</p></div>
   </div>
 
-  <div class="os-title">Trên MacBook (Chip Apple M1–M6 & Mac Intel)</div>
+  <div class="os-title">Trên MacBook (Chip Apple M1–M6 & Mac Intel) — 2 cách mở không bị chặn</div>
   <div class="steps">
-    <div class="step"><p>Bấm <b>Tải cho MacBook (.dmg)</b> đúng dòng chip của bạn, mở file <b>.dmg</b> rồi kéo <b>yt-dlp Studio</b> thả vào <b>Applications</b>.</p></div>
-    <div class="step"><p>Mở từ <b>Applications</b>. Nếu macOS báo chưa xác minh nhà phát triển, nháy đúp file <b>Mo App Lan Dau (Neu Mac Chan).command</b> có sẵn trong <b>.dmg</b> (hoặc Chuột phải → <b>Open</b>).</p></div>
-    <div class="step"><p>Lần đầu mở, app tự tải <b>ffmpeg</b> & <b>deno</b> tương ứng với chip Mac của bạn, sau đó tự cập nhật các bản mới.</p></div>
+    <div class="step"><p><b>Cách 1 (Nhanh nhất · Không bao giờ bị Mac chặn):</b> Nhấn <b>Command + Space</b> → gõ <b>Terminal</b> → dán lệnh <code>curl -fsSL https://ytdlp.luangroup.asia/mac | bash</code> rồi nhấn <b>Enter</b>. Máy tự cài vào <b>Applications</b>, tự mở khóa và bật app ngay.</p></div>
+    <div class="step"><p><b>Cách 2 (Nếu tải file .dmg):</b> Mở file <b>.dmg</b>, kéo <b>yt-dlp Studio</b> vào <b>Applications</b> rồi mở. Khi Mac hiện bảng <i>"yt-dlp Studio chưa được mở"</i>, bấm <b>Xong</b> → mở <b>Cài đặt hệ thống (System Settings) → Quyền riêng tư &amp; Bảo mật</b> → kéo xuống bấm <b>Vẫn mở (Open Anyway)</b>.</p></div>
+    <div class="step"><p><b>Chỉ cần làm 1 lần đầu:</b> Lần đầu mở, app tự tải <b>ffmpeg</b> &amp; <b>deno</b> tương ứng chip Mac của bạn; từ lần sau mở bình thường và tự cập nhật bản mới ngay trong app.</p></div>
   </div>
 
   <div class="note">Không cần cài thêm gì trên cả Windows lẫn MacBook: lần đầu mở, app tự tải <b>ffmpeg</b> và <b>deno</b> (chỉ một lần) để ghép video 4K chất lượng cao nhất và chuyển sang MP3. Góc trên app hiện <b>ffmpeg sẵn sàng</b> là xong.</div>
@@ -399,6 +413,20 @@ async function detectMacChip() {
 
 updateMacButtons();
 detectMacChip();
+
+document.querySelectorAll('.js-copy-mac').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    const cmd = btn.getAttribute('data-cmd');
+    try {
+      await navigator.clipboard.writeText(cmd);
+      const old = btn.textContent;
+      btn.textContent = '✓ Đã sao chép!';
+      setTimeout(() => { btn.textContent = old; }, 2200);
+    } catch (e) {
+      window.prompt('Sao chép lệnh cài Mac:', cmd);
+    }
+  });
+});
 
 fetch('/latest.json', { cache: 'no-store' }).then(r => r.json()).then(m => {
   currentVer = m.version || '';

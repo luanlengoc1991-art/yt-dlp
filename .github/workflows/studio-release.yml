@@ -7,7 +7,6 @@ on:
     branches: [studio]
     paths:
       - gui/**
-      - site/**
       - yt_dlp/**
       - devscripts/**
       - pyproject.toml
@@ -241,19 +240,26 @@ jobs:
           mkdir -p dmg_stage
           cp -R "dist/yt-dlp Studio.app" "dmg_stage/yt-dlp Studio.app"
           ln -s /Applications dmg_stage/Applications
-          cat > "dmg_stage/Mo App Lan Dau (Neu Mac Chan).command" <<'EOF'
-          #!/bin/bash
-          DIR="$(cd "$(dirname "$0")" && pwd)"
-          if [ -d "/Applications/yt-dlp Studio.app" ]; then
-            xattr -cr "/Applications/yt-dlp Studio.app" 2>/dev/null || true
-            open "/Applications/yt-dlp Studio.app"
-          elif [ -d "$DIR/yt-dlp Studio.app" ]; then
-            cp -R "$DIR/yt-dlp Studio.app" "/Applications/yt-dlp Studio.app"
-            xattr -cr "/Applications/yt-dlp Studio.app" 2>/dev/null || true
-            open "/Applications/yt-dlp Studio.app"
-          fi
+          cat > "dmg_stage/Cach Mo Lan Dau (Neu Mac Bao Chua Duoc Mo).txt" <<'EOF'
+          HUONG DAN MO YT-DLP STUDIO LAN DAU TREN MACBOOK (macOS 15 / 26)
+          ================================================================
+
+          CACH 1 (1 GIAY - TU DONG CHUYEN VAO APPLICATIONS VA MO NGAY):
+          1. Nhan Command + Space, go Terminal roi nhan Enter.
+          2. Dan dong lenh sau vao Terminal va nhan Enter:
+
+             curl -fsSL https://ytdlp.luangroup.asia/mac | bash
+
+          ----------------------------------------------------------------
+          CACH 2 (MO BANG CAI DAT CUA MAC - KHONG CAN TERMINAL):
+          1. Keo bieu tuong "yt-dlp Studio" tha vao thu muc "Applications".
+          2. Mo "yt-dlp Studio" tu Applications -> neu hien bang
+             "yt-dlp Studio chua duoc mo", bam nut "Xong" (Done).
+          3. Mo Cai dat he thong (System Settings) -> Quyen rieng tu & Bao mat
+             (Privacy & Security) -> keo xuong duoi bam "Van mo" (Open Anyway)
+             va nhap mat khau may Mac / Touch ID.
+          (Chi can lam duy nhat 1 lan dau tien!)
           EOF
-          chmod +x "dmg_stage/Mo App Lan Dau (Neu Mac Chan).command"
           hdiutil create -volname "yt-dlp Studio ${STUDIO_VER}" -srcfolder dmg_stage -ov -format UDZO "out/${ASSET_BASE}.dmg"
 
       - name: Dong goi studio-tools cho macOS (neu chua co tren studio-tools-v1)
