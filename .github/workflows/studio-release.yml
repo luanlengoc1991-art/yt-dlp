@@ -1,5 +1,5 @@
-# Moi lan push thay doi app len nhanh studio: build yt-dlp-studio.exe -> tao GitHub Release.
-# Worker ytdlp.luangroup.asia/latest.json doc Release moi nhat, nen cac may dang dung app tu cap nhat.
+# Moi lan push thay doi app len nhanh studio: build ban Windows (.exe) + MacBook Apple Silicon & Intel (.dmg / .zip) -> tao GitHub Release.
+# Worker ytdlp.luangroup.asia/latest.json doc Release moi nhat, nen cac may Windows va MacBook dang dung app tu cap nhat.
 name: Studio Release
 
 on:
@@ -7,6 +7,7 @@ on:
     branches: [studio]
     paths:
       - gui/**
+      - site/**
       - yt_dlp/**
       - devscripts/**
       - pyproject.toml
@@ -24,46 +25,92 @@ concurrency:
 permissions: {}
 
 jobs:
-  release:
-    name: Build va phat hanh
-    runs-on: windows-latest
+  prepare:
+    name: Tinh so phien ban
+    runs-on: ubuntu-latest
     permissions:
-      contents: write  # tao GitHub Release
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      GH_TOKEN: ${{ github.token }}
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      notes: ${{ steps.ver.outputs.notes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: So phien ban
+        id: ver
+        env:
+          INPUT_NOTES: ${{ inputs.notes }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          src = Path('gui/studio_version.py').read_text(encoding='utf-8')
+          m = re.search(r"STUDIO_VERSION = '([\d.]+)'", src)
+          base = tuple(int(x) for x in m.group(1).split('.'))
+
+          tags_raw = subprocess.check_output(['git', 'tag', '-l', 'studio-v*'], text=True).splitlines()
+          parsed = []
+          for t in tags_raw:
+              nums = [int(x) for x in re.findall(r'\d+', t)]
+              if len(nums) >= 3:
+                  parsed.append((tuple(nums[:3]), t.removeprefix('studio-v')))
+          parsed.sort(reverse=True)
+          last_ver, last_str = parsed[0] if parsed else (None, None)
+
+          if last_ver and base <= last_ver:
+              version = f'{last_ver[0]}.{last_ver[1]}.{last_ver[2] + 1}'
+          else:
+              version = m.group(1)
+
+          notes = (os.environ.get('INPUT_NOTES') or '').strip()
+          if not notes and last_str:
+              log = subprocess.check_output(
+                  ['git', 'log', '--no-merges', '--format=%s', f'studio-v{last_str}..HEAD', '--', 'gui', 'site', 'yt_dlp'],
+                  text=True,
+              ).splitlines()
+              notes = '; '.join(x.strip() for x in log[:8] if x.strip())
+          if not notes:
+              notes = f'Phien ban {version}'
+          notes = notes.replace('\r', ' ').replace('\n', ' ').strip()
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'version={version}\n')
+              out.write(f'notes={notes}\n')
+          print(f'Phat hanh {version} - {notes}')
+          PY
+
+  windows:
+    name: Build Windows (x64)
+    needs: [prepare]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      STUDIO_VER: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.13'
 
-      - name: So phien ban
-        id: ver
-        env:
-          NOTES: ${{ inputs.notes }}
+      - name: Cap nhat so phien ban
         run: |
           $vf = 'gui/studio_version.py'
           $src = Get-Content $vf -Raw
-          $base = [version][regex]::Match($src, "STUDIO_VERSION = '([\d.]+)'").Groups[1].Value
-          $last = git tag -l 'studio-v*' | ForEach-Object { [version]($_ -replace '^studio-v') } | Sort-Object -Descending | Select-Object -First 1
-          # So trong file cao hon ban da phat hanh thi dung no (doi so lon), khong thi tu tang so cuoi
-          $v = if ($last -and $base -le $last) { "$($last.Major).$($last.Minor).$($last.Build + 1)" } else { "$base" }
-          Set-Content $vf ($src -replace "STUDIO_VERSION = '[\d.]+'", "STUDIO_VERSION = '$v'") -NoNewline -Encoding utf8NoBOM
-          $notes = $env:NOTES
-          if (-not $notes -and $last) {
-            $notes = (git log --no-merges --format='%s' "studio-v$last..HEAD" -- gui yt_dlp | Select-Object -First 8) -join '; '
-          }
-          if (-not $notes) { $notes = "Phien ban $v" }
-          "version=$v" >> $env:GITHUB_OUTPUT
-          Set-Content notes.txt $notes -Encoding utf8NoBOM
-          "Phat hanh $v - $notes"
+          Set-Content $vf ($src -replace "STUDIO_VERSION = '[\d.]+'", "STUDIO_VERSION = '$($env:STUDIO_VER)'") -NoNewline -Encoding utf8NoBOM
 
       - name: Cai thu vien
         run: |
@@ -80,22 +127,280 @@ jobs:
             --collect-all webview --add-data "$PWD\devscripts\logo.ico:devscripts" `
             --exclude-module setuptools --distpath dist --workpath build/studio --specpath build/studio gui/server.py
           if (-not (Test-Path dist/yt-dlp-studio.exe) -or (Get-Item dist/yt-dlp-studio.exe).Length -lt 5MB) { throw 'Build exe that bai' }
+          & .\dist\yt-dlp-studio.exe --smoke-test
+          if ($LASTEXITCODE) { throw 'Smoke test Windows that bai' }
 
-      - name: Tao Release
-        env:
-          STUDIO_VER: ${{ steps.ver.outputs.version }}
+      - name: Tai len artifact Windows
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: studio-bin-windows
+          path: dist/yt-dlp-studio.exe
+          compression-level: 0
+
+  macos:
+    name: Build MacBook (${{ matrix.label }})
+    needs: [prepare]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            label: Apple Silicon M1-M4
+            slug: macos-arm64
+            asset_base: yt-dlp-studio-macos
+            ff_arch: darwin-arm64
+            deno_arch: aarch64-apple-darwin
+            tools_zip: studio-tools-macos-arm64.zip
+          - runner: macos-15-intel
+            label: Intel
+            slug: macos-intel
+            asset_base: yt-dlp-studio-macos-intel
+            ff_arch: darwin-x64
+            deno_arch: x86_64-apple-darwin
+            tools_zip: studio-tools-macos-x64.zip
+    env:
+      STUDIO_VER: ${{ needs.prepare.outputs.version }}
+      ASSET_BASE: ${{ matrix.asset_base }}
+      FF_ARCH: ${{ matrix.ff_arch }}
+      DENO_ARCH: ${{ matrix.deno_arch }}
+      TOOLS_ZIP: ${{ matrix.tools_zip }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Cai thu vien
+        shell: bash
         run: |
-          $v = $env:STUDIO_VER
-          $exe = Get-Item dist/yt-dlp-studio.exe
-          $manifest = [ordered]@{
-            version = $v
-            url     = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/studio-v$v/yt-dlp-studio.exe"
-            sha256  = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-            size    = $exe.Length
-            notes   = (Get-Content notes.txt -Raw).Trim()
-            date    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          python -m pip install -U pip
+          python -m pip install -e ".[default,curl-cffi]" pyinstaller==6.22.0 pywebview==6.2.1 pillow
+
+      - name: Build yt-dlp Studio.app va DMG cho MacBook
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+          from PIL import Image
+
+          vf = Path('gui/studio_version.py')
+          ver = os.environ['STUDIO_VER']
+          vf.write_text(re.sub(r"STUDIO_VERSION = '[\d.]+'", f"STUDIO_VERSION = '{ver}'", vf.read_text(encoding='utf-8')), encoding='utf-8')
+
+          iconset = Path('build/logo.iconset')
+          iconset.mkdir(parents=True, exist_ok=True)
+          im = Image.open('devscripts/logo.ico').convert('RGBA')
+          for sz in (16, 32, 128, 256, 512):
+              im.resize((sz, sz), Image.Resampling.LANCZOS).save(iconset / f'icon_{sz}x{sz}.png')
+              im.resize((sz * 2, sz * 2), Image.Resampling.LANCZOS).save(iconset / f'icon_{sz}x{sz}@2x.png')
+          subprocess.run(['iconutil', '-c', 'icns', str(iconset), '-o', 'build/logo.icns'], check=False)
+          if not Path('build/logo.icns').is_file():
+              im.save('build/logo.icns')
+          PY
+
+          python devscripts/make_lazy_extractors.py
+          python -m PyInstaller --noconfirm --onedir --windowed --log-level WARN --name "yt-dlp Studio" \
+            --icon "$PWD/build/logo.icns" \
+            --osx-bundle-identifier asia.luangroup.ytdlp-studio \
+            --additional-hooks-dir="$PWD/yt_dlp/__pyinstaller" \
+            --add-data "$PWD/gui/index.html:gui" --add-data "$PWD/gui/login.html:gui" \
+            --collect-all webview --add-data "$PWD/devscripts/logo.ico:devscripts" \
+            --exclude-module setuptools --distpath dist --workpath build/studio --specpath build/studio gui/server.py
+
+          python - <<'PY'
+          import os
+          import plistlib
+          from pathlib import Path
+
+          plist_path = Path('dist/yt-dlp Studio.app/Contents/Info.plist')
+          info = plistlib.loads(plist_path.read_bytes())
+          info['CFBundleShortVersionString'] = os.environ['STUDIO_VER']
+          info['CFBundleVersion'] = os.environ['STUDIO_VER']
+          info['NSHighResolutionCapable'] = True
+          info['LSMinimumSystemVersion'] = '11.0'
+          plist_path.write_bytes(plistlib.dumps(info))
+          PY
+
+          codesign --force --deep --sign - "dist/yt-dlp Studio.app"
+          "./dist/yt-dlp Studio.app/Contents/MacOS/yt-dlp Studio" --smoke-test
+
+          mkdir -p out
+          ditto -c -k --sequesterRsrc --keepParent "dist/yt-dlp Studio.app" "out/${ASSET_BASE}.zip"
+
+          mkdir -p dmg_stage
+          cp -R "dist/yt-dlp Studio.app" "dmg_stage/yt-dlp Studio.app"
+          ln -s /Applications dmg_stage/Applications
+          cat > "dmg_stage/Mo App Lan Dau (Neu Mac Chan).command" <<'EOF'
+          #!/bin/bash
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          if [ -d "/Applications/yt-dlp Studio.app" ]; then
+            xattr -cr "/Applications/yt-dlp Studio.app" 2>/dev/null || true
+            open "/Applications/yt-dlp Studio.app"
+          elif [ -d "$DIR/yt-dlp Studio.app" ]; then
+            cp -R "$DIR/yt-dlp Studio.app" "/Applications/yt-dlp Studio.app"
+            xattr -cr "/Applications/yt-dlp Studio.app" 2>/dev/null || true
+            open "/Applications/yt-dlp Studio.app"
+          fi
+          EOF
+          chmod +x "dmg_stage/Mo App Lan Dau (Neu Mac Chan).command"
+          hdiutil create -volname "yt-dlp Studio ${STUDIO_VER}" -srcfolder dmg_stage -ov -format UDZO "out/${ASSET_BASE}.dmg"
+
+      - name: Dong goi studio-tools cho macOS (neu chua co tren studio-tools-v1)
+        shell: bash
+        run: |
+          if curl -fsSLI -o /dev/null "https://github.com/${REPO}/releases/download/studio-tools-v1/${TOOLS_ZIP}"; then
+            echo "Da co ${TOOLS_ZIP} tren studio-tools-v1"
+            exit 0
+          fi
+          python - <<'PY' || echo "Bo qua dong goi tools bo sung (app van tu tai truc tiep)"
+          import gzip
+          import os
+          import shutil
+          import subprocess
+          import urllib.request
+          import zipfile
+          from pathlib import Path
+
+          ff_arch = os.environ['FF_ARCH']
+          deno_arch = os.environ['DENO_ARCH']
+          tools_zip = os.environ['TOOLS_ZIP']
+          tdir = Path('tools_stage')
+          tdir.mkdir(parents=True, exist_ok=True)
+
+          for name in ('ffmpeg', 'ffprobe'):
+              url = f'https://github.com/eugeneware/ffmpeg-static/releases/latest/download/{name}-{ff_arch}.gz'
+              req = urllib.request.Request(url, headers={'User-Agent': 'yt-dlp-studio-ci'})
+              with urllib.request.urlopen(req, timeout=90) as r, gzip.GzipFile(fileobj=r) as gz, open(tdir / name, 'wb') as f:
+                  shutil.copyfileobj(gz, f)
+              os.chmod(tdir / name, 0o755)
+
+          dzip = Path('deno_dl.zip')
+          durl = f'https://github.com/denoland/deno/releases/latest/download/deno-{deno_arch}.zip'
+          req = urllib.request.Request(durl, headers={'User-Agent': 'yt-dlp-studio-ci'})
+          with urllib.request.urlopen(req, timeout=90) as r, open(dzip, 'wb') as f:
+              shutil.copyfileobj(r, f)
+          with zipfile.ZipFile(dzip) as zf:
+              zf.extract('deno', tdir)
+          os.chmod(tdir / 'deno', 0o755)
+
+          for b in ('ffmpeg', 'ffprobe', 'deno'):
+              subprocess.run(['codesign', '--force', '--sign', '-', str(tdir / b)], check=True)
+          subprocess.run([str(tdir / 'ffmpeg'), '-version'], check=True, stdout=subprocess.DEVNULL)
+          subprocess.run([str(tdir / 'deno'), '--version'], check=True, stdout=subprocess.DEVNULL)
+
+          with zipfile.ZipFile(Path('out') / tools_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+              for b in ('ffmpeg', 'ffprobe', 'deno'):
+                  zf.write(tdir / b, arcname=b)
+          print(f'Da tao out/{tools_zip}')
+          PY
+
+      - name: Tai len artifact MacBook
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: studio-bin-${{ matrix.slug }}
+          path: out/*
+          compression-level: 0
+
+  publish:
+    name: Phat hanh Release (Windows + MacBook)
+    needs: [prepare, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TARGET_SHA: ${{ github.sha }}
+      STUDIO_VER: ${{ needs.prepare.outputs.version }}
+      STUDIO_NOTES: ${{ needs.prepare.outputs.notes }}
+    steps:
+      - name: Tai cac goi da build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: artifact
+          pattern: studio-bin-*
+          merge-multiple: true
+
+      - name: Tao latest.json va GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tf in artifact/studio-tools-macos-*.zip; do
+            if [ -f "$tf" ]; then
+              gh release upload studio-tools-v1 "$tf" --repo "$REPO" --clobber || true
+              rm -f "$tf"
+            fi
+          done
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          art = Path('artifact')
+          ver = os.environ['STUDIO_VER']
+          repo = os.environ['REPO']
+          notes = os.environ['STUDIO_NOTES']
+          base = f'https://github.com/{repo}/releases/download/studio-v{ver}'
+
+          def info(name):
+              p = art / name
+              return {
+                  'url': f'{base}/{name}',
+                  'sha256': hashlib.sha256(p.read_bytes()).hexdigest(),
+                  'size': p.stat().st_size,
+              }
+
+          win = info('yt-dlp-studio.exe')
+          mac_zip = info('yt-dlp-studio-macos.zip')
+          mac_dmg = art / 'yt-dlp-studio-macos.dmg'
+          intel_zip = info('yt-dlp-studio-macos-intel.zip')
+          intel_dmg = art / 'yt-dlp-studio-macos-intel.dmg'
+
+          manifest = {
+              'version': ver,
+              'url': win['url'],
+              'sha256': win['sha256'],
+              'size': win['size'],
+              'macos': {
+                  'dmg_url': f'{base}/yt-dlp-studio-macos.dmg',
+                  'dmg_size': mac_dmg.stat().st_size,
+                  **mac_zip,
+              },
+              'macos_intel': {
+                  'dmg_url': f'{base}/yt-dlp-studio-macos-intel.dmg',
+                  'dmg_size': intel_dmg.stat().st_size,
+                  **intel_zip,
+              },
+              'notes': notes,
+              'date': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
           }
-          $manifest | ConvertTo-Json | Set-Content dist/latest.json -Encoding utf8NoBOM
-          gh release create "studio-v$v" dist/yt-dlp-studio.exe dist/latest.json --target $env:GITHUB_SHA `
-            --title "yt-dlp Studio $v" --notes-file notes.txt --latest
-          if ($LASTEXITCODE) { throw 'Tao Release that bai' }
+          (art / 'latest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+          Path('notes.txt').write_text(notes + '\n', encoding='utf-8')
+          PY
+
+          gh release create "studio-v${STUDIO_VER}" \
+            artifact/yt-dlp-studio.exe \
+            artifact/yt-dlp-studio-macos.dmg \
+            artifact/yt-dlp-studio-macos.zip \
+            artifact/yt-dlp-studio-macos-intel.dmg \
+            artifact/yt-dlp-studio-macos-intel.zip \
+            artifact/latest.json \
+            --repo "$REPO" \
+            --target "$TARGET_SHA" \
+            --title "yt-dlp Studio ${STUDIO_VER}" \
+            --notes-file notes.txt \
+            --latest
