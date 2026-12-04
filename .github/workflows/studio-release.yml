@@ -147,7 +147,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-latest
             label: Apple Silicon M1-M4
             slug: macos-arm64
             asset_base: yt-dlp-studio-macos
