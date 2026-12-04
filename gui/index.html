@@ -1325,7 +1325,7 @@ async function loadSettings() {
         <div class="ctl"><button class="btn btn-primary btn-sm" id="setCheckUpd">↻ Kiểm tra & Cập nhật ngay</button></div></div>
       <div class="srow"><div class="lbl"><b>Tải & chia sẻ app (Windows & MacBook)</b><span>${esc(APP_PAGE)} · gửi cho máy Windows hoặc MacBook khác</span></div>
         <div class="ctl"><a class="btn btn-ghost btn-sm" href="${esc(WIN_DL)}" target="_blank" rel="noopener">Tải Windows (.exe)</a>
-          <a class="btn btn-ghost btn-sm" href="${esc(MAC_DL)}" target="_blank" rel="noopener">Tải MacBook M1–M4 (.dmg)</a>
+          <a class="btn btn-ghost btn-sm" href="${esc(MAC_DL)}" target="_blank" rel="noopener">Tải MacBook M1–M6 (.dmg)</a>
           <a class="btn btn-ghost btn-sm" href="${esc(MAC_INTEL_DL)}" target="_blank" rel="noopener" title="Cho MacBook đời cũ chạy chip Intel">Mac Intel</a>
           <button class="btn btn-ghost btn-sm" id="setCopyLink">Sao chép link</button></div></div>
       <div class="srow"><div class="lbl"><b>ffmpeg</b><span>Cần để ghép video chất lượng cao và chuyển sang MP3</span></div>
@@ -1399,7 +1399,7 @@ async function loadSettings() {
   });
   const auto = $('#setAutostart');
   if (auto) auto.onchange = async () => {
-    try { const r = await api('/api/settings/autostart', { enabled: auto.checked }); toast(r.enabled ? 'Đã bật khởi động cùng Windows' : 'Đã tắt khởi động cùng Windows'); }
+    try { const r = await api('/api/settings/autostart', { enabled: auto.checked }); const osName = s.platform === 'darwin' ? 'macOS' : 'Windows'; toast(r.enabled ? `Đã bật khởi động cùng ${osName}` : `Đã tắt khởi động cùng ${osName}`); }
     catch (err) { toast(err.message); auto.checked = !auto.checked; }
   };
 }

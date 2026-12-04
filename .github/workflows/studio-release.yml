@@ -148,7 +148,7 @@ jobs:
       matrix:
         include:
           - runner: macos-latest
-            label: Apple Silicon M1-M4
+            label: Apple Silicon M1-M6
             slug: macos-arm64
             asset_base: yt-dlp-studio-macos
             ff_arch: darwin-arm64

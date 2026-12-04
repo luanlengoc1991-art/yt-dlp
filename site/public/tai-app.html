@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>yt-dlp Studio · Tải video & âm thanh cho Windows & MacBook</title>
-<meta name="description" content="Ứng dụng Windows & MacBook tải video và âm thanh từ YouTube, TikTok, Vimeo, Facebook, Instagram… Dán link, chọn chất lượng, tải về. Tự cập nhật.">
+<title>yt-dlp Studio · Tải video & âm thanh cho Windows & MacBook (M1–M6 & Intel)</title>
+<meta name="description" content="Ứng dụng Windows & MacBook (chip Apple Silicon M1, M2, M3, M4, M5, M6 và Mac Intel) tải video và âm thanh từ YouTube, TikTok, Vimeo, Facebook, Instagram… Tự nhận diện chip và tự cập nhật.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230ac86e'/%3E%3Cpath d='M12 5v9M8 10l4 4 4-4M7 18h10' stroke='%2304120a' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -12,7 +12,7 @@
 <style>
   :root {
     --bg:#070a08; --panel:#0d130f; --panel-2:#121a14; --line:#1c271f; --line-2:#2b3b2f;
-    --text:#eef3ef; --muted:#94a89a; --dim:#5f7265; --accent:#0ac86e; --lime:#7ee85c; --ink:#04120a;
+    --text:#eef3ef; --muted:#94a89a; --dim:#5f7265; --accent:#0ac86e; --cyan:#15a4cf; --lime:#7ee85c; --ink:#04120a;
     --display:"Bricolage Grotesque","Be Vietnam Pro","Segoe UI",system-ui,sans-serif;
   }
   * { box-sizing:border-box; }
@@ -46,13 +46,16 @@
   .btn-lg { height:56px; padding:0 26px; font-size:16px; border-radius:14px; }
 
   /* Hero */
-  .hero { display:grid; grid-template-columns:1.25fr 1fr; gap:48px; align-items:end; padding:110px 0 72px; }
+  .hero { display:grid; grid-template-columns:1.28fr 1fr; gap:48px; align-items:end; padding:100px 0 72px; }
   .tag { display:inline-flex; gap:8px; align-items:center; font-size:13px; color:var(--muted); border:1px solid var(--line-2); background:rgba(13,19,15,.7); padding:6px 13px; border-radius:99px; margin-bottom:22px; }
   .tag i { width:7px; height:7px; border-radius:50%; background:var(--lime); box-shadow:0 0 10px var(--lime); }
-  h1 { font-family:var(--display); font-weight:800; font-size:clamp(40px,6.2vw,78px); line-height:1.02; letter-spacing:-.045em; margin:0 0 22px; }
+  h1 { font-family:var(--display); font-weight:800; font-size:clamp(40px,6.2vw,76px); line-height:1.02; letter-spacing:-.045em; margin:0 0 22px; }
   h1 em { font-style:normal; color:var(--lime); }
-  .lead { color:var(--muted); font-size:18px; max-width:580px; margin:0 0 30px; }
+  .lead { color:var(--muted); font-size:18px; max-width:590px; margin:0 0 28px; }
   .ctas { display:flex; gap:12px; flex-wrap:wrap; }
+  .detect-pill { display:none; margin-top:14px; padding:10px 14px; border-radius:12px; font-size:13.5px; background:rgba(21,164,207,.1); border:1px solid rgba(21,164,207,.35); color:#cfeef8; max-width:fit-content; }
+  .detect-pill.show { display:inline-flex; gap:8px; align-items:center; }
+  .detect-pill b { color:#fff; }
   .alt-dl { color:var(--muted); font-size:13px; margin-top:12px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
   .alt-dl a { color:var(--lime); text-decoration:underline; text-underline-offset:3px; }
   .meta { color:var(--dim); font-size:13px; margin-top:10px; }
@@ -76,10 +79,10 @@
   .prog { height:6px; border-radius:99px; background:#121a14; margin-top:16px; overflow:hidden; }
   .prog div { width:64%; height:100%; background:linear-gradient(90deg,var(--accent),var(--lime)); box-shadow:0 0 12px rgba(126,232,92,.5); }
 
-  /* Tính năng */
-  h2 { font-family:var(--display); font-weight:800; font-size:clamp(30px,4vw,46px); letter-spacing:-.04em; line-height:1.08; margin:110px 0 12px; }
+  /* Tính năng & Bảng chọn chip MacBook */
+  h2 { font-family:var(--display); font-weight:800; font-size:clamp(30px,4vw,46px); letter-spacing:-.04em; line-height:1.08; margin:104px 0 12px; }
   h2 em { font-style:normal; color:var(--lime); }
-  .sub { color:var(--muted); margin:0 0 32px; max-width:620px; }
+  .sub { color:var(--muted); margin:0 0 32px; max-width:660px; }
   .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; }
   .f { background:rgba(13,19,15,.82); border:1px solid var(--line); border-radius:20px; padding:24px; transition:border-color .2s, transform .2s; }
   .f:hover { border-color:#2f4234; transform:translateY(-2px); }
@@ -87,6 +90,24 @@
   .f p { margin:0; color:var(--muted); font-size:14px; }
   .f .i { width:40px; height:40px; border-radius:12px; display:grid; place-items:center; background:rgba(10,200,110,.1); color:var(--lime); border:1px solid rgba(126,232,92,.2); }
   .f .i svg { width:19px; height:19px; }
+
+  /* Bảng tương thích chip MacBook */
+  .mac-grid { display:grid; grid-template-columns:1.25fr 1fr; gap:16px; }
+  .mcard { background:rgba(13,19,15,.86); border:1px solid var(--line-2); border-radius:22px; padding:28px; display:flex; flex-direction:column; justify-content:space-between; gap:20px; position:relative; }
+  .mcard.rec { border-color:rgba(21,164,207,.45); box-shadow:0 24px 64px rgba(0,0,0,.45), inset 0 0 0 1px rgba(126,232,92,.08);
+    background:radial-gradient(520px 220px at 0% 0%, rgba(21,164,207,.13), transparent 70%), rgba(13,19,15,.9); }
+  .mcard.detected { outline:2px solid var(--lime); outline-offset:2px; }
+  .mbadge { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:700; padding:4px 11px; border-radius:99px; background:rgba(10,200,110,.14); color:var(--lime); border:1px solid rgba(126,232,92,.28); width:fit-content; margin-bottom:10px; }
+  .mbadge.intel { background:rgba(255,255,255,.05); color:var(--muted); border-color:var(--line-2); }
+  .mcard h3 { font-family:var(--display); font-size:24px; font-weight:800; letter-spacing:-.03em; margin:0 0 8px; }
+  .mcard p { margin:0; color:var(--muted); font-size:14px; }
+  .chip-tags { display:flex; flex-wrap:wrap; gap:7px; margin:16px 0; }
+  .chip-tags span { padding:5px 11px; border-radius:9px; font-size:12.5px; font-weight:700; background:#09100c; border:1px solid var(--line-2); color:var(--text); }
+  .chip-tags span.new { border-color:rgba(21,164,207,.5); background:rgba(21,164,207,.12); color:#b9ecfb; }
+  .mlist { margin:0; padding:0; list-style:none; display:grid; gap:8px; font-size:13.5px; color:var(--muted); }
+  .mlist li { display:flex; gap:8px; align-items:flex-start; }
+  .mlist li::before { content:"✓"; color:var(--lime); font-weight:800; flex-shrink:0; }
+  .mlist b { color:var(--text); }
 
   /* Cài đặt */
   .os-title { font-family:var(--display); font-size:19px; font-weight:700; margin:24px 0 12px; color:var(--text); display:flex; align-items:center; gap:8px; }
@@ -96,9 +117,10 @@
   .step p { margin:0; color:var(--muted); font-size:14px; }
   .step b { color:var(--text); }
   .note { margin-top:14px; padding:16px 18px; border-radius:16px; background:rgba(10,200,110,.06); border:1px solid rgba(126,232,92,.22); color:var(--muted); font-size:14px; }
+  .note b { color:var(--text); }
   .note code { color:var(--lime); background:rgba(4,18,10,.8); padding:2px 7px; border-radius:6px; font-size:13px; }
 
-  .final { margin-top:110px; padding:56px 40px; border-radius:28px; border:1px solid var(--line-2); text-align:center;
+  .final { margin-top:104px; padding:56px 40px; border-radius:28px; border-1px solid var(--line-2); border:1px solid var(--line-2); text-align:center;
     background: radial-gradient(600px 260px at 50% 0%, rgba(10,200,110,.18), transparent 70%), rgba(13,19,15,.85); }
   .final h2 { margin:0 0 12px; }
   .final p { color:var(--muted); margin:0 0 26px; }
@@ -109,7 +131,8 @@
   @media (max-width:980px) {
     nav { grid-template-columns:1fr auto; } .menu { display:none; }
     .hero { grid-template-columns:1fr; padding:64px 0 48px; gap:32px; }
-    .grid, .steps { grid-template-columns:1fr 1fr; }
+    .grid, .steps, .mac-grid { grid-template-columns:1fr 1fr; }
+    .mac-grid { grid-template-columns:1fr; }
   }
   @media (max-width:640px) {
     .wrap { padding:14px 16px 48px; }
@@ -127,6 +150,7 @@
   <nav>
     <a class="brand" href="/tai-app"><span class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#04120a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg></span>yt-dlp Studio</a>
     <div class="menu">
+      <a href="#chip-mac">Chip MacBook</a>
       <a href="#tinh-nang">Tính năng</a>
       <a href="#cai-dat">Cài đặt</a>
       <a href="https://github.com/luanlengoc1991-art/yt-dlp/tree/studio" target="_blank" rel="noopener">Mã nguồn</a>
@@ -142,28 +166,29 @@
     <div>
       <span class="tag"><i></i><span id="ver">Phiên bản mới nhất</span></span>
       <h1>Tải video <em>chất lượng cao</em> chỉ với một link</h1>
-      <p class="lead">Ứng dụng cho <b>Windows</b> & <b>MacBook</b> tải video và âm thanh từ YouTube, TikTok, Vimeo, Facebook, Instagram, X, SoundCloud và hơn 1.800 trang khác. Chạy ngay trên máy bạn, tự cập nhật.</p>
+      <p class="lead">Ứng dụng cho <b>Windows</b> & <b>MacBook</b> (hỗ trợ đầy đủ chip <b>Apple M1 → M6</b> mới nhất và <b>Mac Intel</b>) tải video, âm thanh từ YouTube, TikTok, Vimeo, Facebook, Instagram, X, SoundCloud và hơn 1.800 trang khác.</p>
       <div class="ctas">
         <a class="btn btn-primary btn-lg js-win" href="/yt-dlp-studio.exe" download>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
           <span>Tải cho Windows</span>
         </a>
-        <a class="btn btn-mac btn-lg js-mac" href="https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio-macos.dmg">
+        <a class="btn btn-mac btn-lg js-mac-main" href="/yt-dlp-studio-macos.dmg">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
-          <span>Tải cho MacBook (M1–M4)</span>
+          <span>Tải cho MacBook · Chip M1–M6</span>
         </a>
       </div>
+      <div class="detect-pill" id="macDetect"></div>
       <div class="alt-dl">
-        <span>MacBook đời cũ chip Intel: <a class="js-mac-intel" href="https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio-macos-intel.dmg">Tải bản Mac Intel (.dmg)</a></span>
+        <span>MacBook đời cũ (2020 trở về trước): <a class="js-mac-intel" href="/yt-dlp-studio-macos-intel.dmg">Tải bản Mac chip Intel (.dmg)</a></span>
         <span>·</span>
-        <a href="#cai-dat">Hướng dẫn mở lần đầu</a>
+        <a href="#chip-mac">Xem bảng chọn đúng chip MacBook ↓</a>
       </div>
-      <div class="meta" id="meta">Windows 10 / 11 (64-bit) · macOS 11+ (Apple Silicon M1–M4 & Intel)</div>
+      <div class="meta" id="meta">Windows 10 / 11 (64-bit) · macOS 11 → macOS 15 / 26 (Apple Silicon M1–M6 & Intel)</div>
     </div>
     <div class="stats">
       <div><b>1.800+</b><span>trang web hỗ trợ</span></div>
-      <div><b>4K</b><span>video, kèm MP3 / M4A</span></div>
-      <div><b>Win + Mac</b><span>chạy mượt trên cả hai</span></div>
+      <div><b>M1 → M6</b><span>& Mac Intel chạy gốc</span></div>
+      <div><b>4K + MP3</b><span>ghép chuẩn có ảnh bìa</span></div>
       <div><b>Tự động</b><span>cập nhật bản mới</span></div>
     </div>
   </section>
@@ -178,6 +203,70 @@
         <div class="prog"><div></div></div>
       </div>
     </div>
+  </div>
+
+  <h2 id="chip-mac">Tương thích mọi <em>dòng chip MacBook</em> hiện nay</h2>
+  <p class="sub">Chúng tôi đóng gói riêng 2 bản chạy gốc (native) cho kiến trúc Apple Silicon (<code>arm64</code>) và Intel (<code>x86_64</code>) để máy chạy mát, nhanh tối đa và không cần cài Rosetta 2.</p>
+
+  <div class="mac-grid">
+    <div class="mcard rec" id="cardArm">
+      <div>
+        <span class="mbadge" id="badgeArm">★ Khuyên dùng · 95% máy Mac hiện nay (Cuối 2020 – 2026+)</span>
+        <h3>Bản Apple Silicon (Chip dòng M)</h3>
+        <p>Chạy gốc tốc độ tối đa trên toàn bộ thế hệ chip Apple Silicon từ M1 tới M5, M6 mới nhất.</p>
+        <div class="chip-tags">
+          <span class="new">M6 / M6 Pro / M6 Max</span>
+          <span class="new">M5 / M5 Pro / M5 Max</span>
+          <span>M4 / M4 Pro / M4 Max</span>
+          <span>M3 / M3 Pro / M3 Max</span>
+          <span>M2 / Pro / Max / Ultra</span>
+          <span>M1 / Pro / Max / Ultra</span>
+        </div>
+        <ul class="mlist">
+          <li><span><b>MacBook Air 13" & 15":</b> mọi đời M1, M2, M3, M4, M5 (2020 – 2026).</span></li>
+          <li><span><b>MacBook Pro 13", 14" & 16":</b> mọi đời M1 → M5 Pro/Max và M6 / OLED (2020 – 2026+).</span></li>
+          <li><span><b>Máy bàn Mac:</b> iMac, Mac mini, Mac Studio, Mac Pro dùng chip dòng M.</span></li>
+          <li><span><b>Hệ điều hành:</b> macOS 11 Big Sur → macOS 14 Sonoma, 15 Sequoia, 26 Tahoe.</span></li>
+        </ul>
+      </div>
+      <div>
+        <a class="btn btn-mac js-mac-arm" href="/yt-dlp-studio-macos.dmg" style="width:100%">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
+          <span>Tải bản Apple Silicon M1–M6 (.dmg)</span>
+        </a>
+      </div>
+    </div>
+
+    <div class="mcard" id="cardIntel">
+      <div>
+        <span class="mbadge intel" id="badgeIntel">Dành cho Mac đời cũ (2015 – đầu 2020)</span>
+        <h3>Bản Mac chip Intel (x86_64)</h3>
+        <p>Dành riêng cho các dòng MacBook sản xuất từ đầu năm 2020 trở về trước dùng vi xử lý Intel.</p>
+        <div class="chip-tags">
+          <span>Intel Core i9</span>
+          <span>Intel Core i7</span>
+          <span>Intel Core i5</span>
+          <span>Intel Core i3</span>
+          <span>Intel Xeon</span>
+        </div>
+        <ul class="mlist">
+          <li><span><b>MacBook Air Intel:</b> các đời 2017, 2018, 2019, đầu 2020.</span></li>
+          <li><span><b>MacBook Pro Intel 13", 15" & 16":</b> các đời 2015 – 2020 (Touch Bar & không Touch Bar).</span></li>
+          <li><span><b>Máy bàn Mac Intel:</b> iMac 21.5"/27", Mac mini 2018, Mac Pro Intel.</span></li>
+          <li><span><b>Hệ điều hành:</b> yêu cầu macOS 11 Big Sur trở lên (11, 12, 13, 14, 15).</span></li>
+        </ul>
+      </div>
+      <div>
+        <a class="btn btn-ghost js-mac-intel" href="/yt-dlp-studio-macos-intel.dmg" style="width:100%">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
+          <span>Tải bản Mac chip Intel (.dmg)</span>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <div class="note">
+    <b>Cách xem nhanh MacBook của bạn dùng chip gì (3 giây):</b> Bấm biểu tượng <b></b> ở góc trên cùng bên trái màn hình → chọn <b>Giới thiệu về máy Mac này</b> (<code>About This Mac</code>). Nếu thấy dòng <b>Chip: Apple M1 / M2 / M3 / M4 / M5 / M6</b> → chọn <b>Bản Apple Silicon</b>; nếu thấy dòng <b>Bộ xử lý (Processor): Intel Core…</b> → chọn <b>Bản Mac chip Intel</b>.
   </div>
 
   <h2 id="tinh-nang">Mọi thứ cần để tải, <em>trong một app</em></h2>
@@ -201,26 +290,26 @@
     <div class="step"><p>Dán link vào ô, chọn chất lượng, bấm <b>Tải xuống</b>. Xem file ở tab <b>Thư viện</b>.</p></div>
   </div>
 
-  <div class="os-title">Trên MacBook (Apple Silicon M1–M4 & Intel)</div>
+  <div class="os-title">Trên MacBook (Chip Apple M1–M6 & Mac Intel)</div>
   <div class="steps">
-    <div class="step"><p>Bấm <b>Tải cho MacBook (.dmg)</b>, mở file <b>.dmg</b> rồi kéo biểu tượng <b>yt-dlp Studio</b> thả vào thư mục <b>Applications</b>.</p></div>
+    <div class="step"><p>Bấm <b>Tải cho MacBook (.dmg)</b> đúng dòng chip của bạn, mở file <b>.dmg</b> rồi kéo <b>yt-dlp Studio</b> thả vào <b>Applications</b>.</p></div>
     <div class="step"><p>Mở từ <b>Applications</b>. Nếu macOS báo chưa xác minh nhà phát triển, nháy đúp file <b>Mo App Lan Dau (Neu Mac Chan).command</b> có sẵn trong <b>.dmg</b> (hoặc Chuột phải → <b>Open</b>).</p></div>
-    <div class="step"><p>Lần đầu mở, app tự tải <b>ffmpeg</b> & <b>deno</b> cho macOS, sau đó tự cập nhật phiên bản mới ngay trong app.</p></div>
+    <div class="step"><p>Lần đầu mở, app tự tải <b>ffmpeg</b> & <b>deno</b> tương ứng với chip Mac của bạn, sau đó tự cập nhật các bản mới.</p></div>
   </div>
 
   <div class="note">Không cần cài thêm gì trên cả Windows lẫn MacBook: lần đầu mở, app tự tải <b>ffmpeg</b> và <b>deno</b> (chỉ một lần) để ghép video 4K chất lượng cao nhất và chuyển sang MP3. Góc trên app hiện <b>ffmpeg sẵn sàng</b> là xong.</div>
 
   <section class="final">
     <h2>Sẵn sàng <em>tải video?</em></h2>
-    <p>Miễn phí, chạy trên máy bạn, tự cập nhật trên cả Windows và MacBook.</p>
+    <p>Miễn phí, chạy trên máy bạn, tự cập nhật trên cả Windows và mọi dòng MacBook hiện nay.</p>
     <div class="ctas">
       <a class="btn btn-primary btn-lg js-win" href="/yt-dlp-studio.exe" download>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
         <span>Tải cho Windows</span>
       </a>
-      <a class="btn btn-mac btn-lg js-mac" href="https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio-macos.dmg">
+      <a class="btn btn-mac btn-lg js-mac-main" href="/yt-dlp-studio-macos.dmg">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
-        <span>Tải cho MacBook (M1–M4)</span>
+        <span>Tải cho MacBook · Chip M1–M6</span>
       </a>
     </div>
   </section>
@@ -231,40 +320,99 @@
   </footer>
 </div>
 <script>
-const isMac = /Mac|iPhone|iPod|iPad/i.test(navigator.platform || navigator.userAgent || '');
-if (isMac) {
-  const nav = document.getElementById('navDownload');
-  if (nav) {
-    nav.href = 'https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio-macos.dmg';
-    nav.removeAttribute('download');
-    nav.firstChild.textContent = 'Tải cho Mac ';
+const ARM_URL = '/yt-dlp-studio-macos.dmg';
+const INTEL_URL = '/yt-dlp-studio-macos-intel.dmg';
+const isMac = /Mac/i.test(navigator.platform || navigator.userAgent || '') && !/iPhone|iPod|iPad/i.test(navigator.userAgent || '');
+let detectedMacArch = null; // 'arm' | 'intel' | null
+let detectedChipName = '';
+let currentVer = '';
+
+function updateMacButtons() {
+  const vSuffix = currentVer ? ' (v' + currentVer + ')' : '';
+  document.querySelectorAll('.js-mac-arm').forEach(a => {
+    const sp = a.querySelector('span');
+    if (sp) sp.textContent = 'Tải bản Apple Silicon M1–M6' + vSuffix;
+  });
+  document.querySelectorAll('.js-mac-main').forEach(a => {
+    const sp = a.querySelector('span');
+    if (detectedMacArch === 'intel') {
+      a.href = INTEL_URL;
+      if (sp) sp.textContent = 'Tải cho MacBook Intel' + vSuffix;
+    } else {
+      a.href = ARM_URL;
+      if (sp) sp.textContent = 'Tải cho MacBook · Chip M1–M6' + vSuffix;
+    }
+  });
+  if (isMac) {
+    const nav = document.getElementById('navDownload');
+    if (nav) {
+      nav.href = detectedMacArch === 'intel' ? INTEL_URL : ARM_URL;
+      nav.removeAttribute('download');
+      nav.firstChild.textContent = detectedMacArch === 'intel' ? 'Tải cho Mac Intel ' : 'Tải cho Mac ';
+    }
   }
 }
+
+async function detectMacChip() {
+  if (!isMac) return;
+  let arch = '';
+  let gpu = '';
+  try {
+    if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+      const hi = await navigator.userAgentData.getHighEntropyValues(['architecture']);
+      arch = (hi.architecture || '').toLowerCase();
+    }
+  } catch (e) {}
+  try {
+    const cv = document.createElement('canvas');
+    const gl = cv.getContext('webgl') || cv.getContext('experimental-webgl');
+    if (gl) {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      gpu = dbg ? (gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : (gl.getParameter(gl.RENDERER) || '');
+    }
+  } catch (e) {}
+
+  const mMatch = gpu.match(/Apple\s+(M\d+(?:\s+(?:Pro|Max|Ultra))?)/i);
+  if (mMatch) detectedChipName = 'Apple ' + mMatch[1];
+
+  if (arch === 'arm' || /Apple M\d/i.test(gpu)) {
+    detectedMacArch = 'arm';
+  } else if (arch === 'x86' || /Intel|AMD|Radeon/i.test(gpu)) {
+    detectedMacArch = 'intel';
+  } else if (/Apple GPU/i.test(gpu)) {
+    // Safari trên macOS ẩn số hiệu GPU thành "Apple GPU" trên các máy Apple Silicon
+    detectedMacArch = 'arm';
+  }
+
+  const pill = document.getElementById('macDetect');
+  if (pill && detectedMacArch === 'arm') {
+    pill.innerHTML = '✓ Đã nhận diện máy Mac dùng chip <b>' + (detectedChipName || 'Apple Silicon (M1–M6)') + '</b> — bấm nút <b>Tải cho MacBook · Chip M1–M6</b>';
+    pill.classList.add('show');
+    document.getElementById('cardArm')?.classList.add('detected');
+  } else if (pill && detectedMacArch === 'intel') {
+    pill.innerHTML = '✓ Đã nhận diện máy Mac dùng chip <b>Intel</b> — đã tự chuyển nút chính sang <b>Bản Mac chip Intel (.dmg)</b>';
+    pill.classList.add('show');
+    document.getElementById('cardIntel')?.classList.add('detected');
+  }
+  updateMacButtons();
+}
+
+updateMacButtons();
+detectMacChip();
+
 fetch('/latest.json', { cache: 'no-store' }).then(r => r.json()).then(m => {
-  document.getElementById('ver').textContent = 'Phiên bản ' + m.version + ' · Windows & MacBook';
+  currentVer = m.version || '';
+  document.getElementById('ver').textContent = 'Phiên bản ' + m.version + ' · Windows & MacBook (M1–M6 & Intel)';
   document.querySelectorAll('.js-win').forEach(a => {
     a.setAttribute('download', 'yt-dlp-studio-' + m.version + '.exe');
     a.title = 'yt-dlp-studio-' + m.version + '.exe';
     const sp = a.querySelector('span');
     if (sp) sp.textContent = 'Tải cho Windows (v' + m.version + ')';
   });
-  if (m.macos && m.macos.dmg_url) {
-    document.querySelectorAll('.js-mac').forEach(a => {
-      a.href = m.macos.dmg_url;
-      const sp = a.querySelector('span');
-      if (sp) sp.textContent = 'Tải cho MacBook M1–M4 (v' + m.version + ')';
-    });
-    if (isMac) {
-      const nav = document.getElementById('navDownload');
-      if (nav) nav.href = m.macos.dmg_url;
-    }
-  }
-  if (m.macos_intel && m.macos_intel.dmg_url) {
-    document.querySelectorAll('.js-mac-intel').forEach(a => { a.href = m.macos_intel.dmg_url; });
-  }
+  updateMacButtons();
   const winMb = m.size ? 'Win ' + (m.size / 1048576).toFixed(1) + ' MB · ' : '';
   const macMb = m.macos && m.macos.dmg_size ? 'Mac ' + (m.macos.dmg_size / 1048576).toFixed(1) + ' MB · ' : '';
-  document.getElementById('meta').textContent = winMb + macMb + 'Windows 10/11 (64-bit) · macOS 11+ (M1–M4 & Intel)';
+  document.getElementById('meta').textContent = winMb + macMb + 'Windows 10/11 · macOS 11+ (Apple Silicon M1–M6 & Mac Intel)';
   if (m.date) document.getElementById('date').textContent = 'Cập nhật ' + new Date(m.date).toLocaleDateString('vi-VN');
 }).catch(() => {});
 </script>
