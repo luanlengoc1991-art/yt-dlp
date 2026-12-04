@@ -464,21 +464,27 @@ document.querySelectorAll('.js-mac-main, .js-mac-arm, .js-mac-intel').forEach(a 
 document.getElementById('macModalClose')?.addEventListener('click', () => macModal?.classList.remove('open'));
 macModal?.addEventListener('click', e => { if (e.target === macModal) macModal.classList.remove('open'); });
 
-fetch('/latest.json', { cache: 'no-store' }).then(r => r.json()).then(m => {
-  currentVer = m.version || '';
-  document.getElementById('ver').textContent = 'Phiên bản ' + m.version + ' · Windows & MacBook (M1–M6 & Intel)';
-  document.querySelectorAll('.js-win').forEach(a => {
-    a.setAttribute('download', 'yt-dlp-studio-' + m.version + '.exe');
-    a.title = 'yt-dlp-studio-' + m.version + '.exe';
-    const sp = a.querySelector('span');
-    if (sp) sp.textContent = 'Tải cho Windows (v' + m.version + ')';
-  });
-  updateMacButtons();
-  const winMb = m.size ? 'Win ' + (m.size / 1048576).toFixed(1) + ' MB · ' : '';
-  const macMb = m.macos && m.macos.dmg_size ? 'Mac ' + (m.macos.dmg_size / 1048576).toFixed(1) + ' MB · ' : '';
-  document.getElementById('meta').textContent = winMb + macMb + 'Windows 10/11 · macOS 11+ (Apple Silicon M1–M6 & Mac Intel)';
-  if (m.date) document.getElementById('date').textContent = 'Cập nhật ' + new Date(m.date).toLocaleDateString('vi-VN');
-}).catch(() => {});
+function syncLatestReleaseInfo() {
+  fetch('/latest.json?t=' + Date.now(), { cache: 'no-store' }).then(r => r.json()).then(m => {
+    if (!m || !m.version) return;
+    currentVer = m.version || '';
+    document.getElementById('ver').textContent = 'Phiên bản ' + m.version + ' · Tự động đồng bộ bản mới nhất';
+    document.querySelectorAll('.js-win').forEach(a => {
+      a.setAttribute('download', 'yt-dlp-studio-' + m.version + '.exe');
+      a.title = 'yt-dlp-studio-' + m.version + '.exe';
+      const sp = a.querySelector('span');
+      if (sp) sp.textContent = 'Tải cho Windows (v' + m.version + ')';
+    });
+    updateMacButtons();
+    const winMb = m.size ? 'Win ' + (m.size / 1048576).toFixed(1) + ' MB · ' : '';
+    const macMb = m.macos && m.macos.dmg_size ? 'Mac ' + (m.macos.dmg_size / 1048576).toFixed(1) + ' MB · ' : '';
+    document.getElementById('meta').textContent = winMb + macMb + 'Windows 10/11 · macOS 11+ (M1–M6 & Intel) · Tự cập nhật tức thì mọi máy';
+    if (m.date) document.getElementById('date').textContent = 'Cập nhật ' + new Date(m.date).toLocaleDateString('vi-VN');
+  }).catch(() => {});
+}
+syncLatestReleaseInfo();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) syncLatestReleaseInfo(); });
+window.addEventListener('focus', syncLatestReleaseInfo);
 </script>
 </body>
 </html>

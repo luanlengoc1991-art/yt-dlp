@@ -1466,8 +1466,8 @@ async function pollUpdate() {
   if (key === lastUpd) return; lastUpd = key;
   if (u.status === 'ready') {
     box.hidden = false; btn.hidden = false;
-    $('#updTitle').textContent = `Đã tải xong phiên bản ${u.latest} — sẵn sàng cập nhật`;
-    $('#updNotes').textContent = 'Bấm "Cập nhật ngay" hoặc chờ tự khởi động lại khi hết lượt tải (tối đa 30 phút). ' + (u.notes || '');
+    $('#updTitle').textContent = `Đã tải xong phiên bản ${u.latest} — đang tự động đồng bộ`;
+    $('#updNotes').textContent = 'Ứng dụng tự khởi động lại ngay khi không có lượt tải đang chạy (hoặc bấm "Cập nhật ngay"). ' + (u.notes || '');
   } else if (u.status === 'downloading' || u.status === 'available') {
     box.hidden = false; btn.hidden = true;
     $('#updTitle').textContent = `Đang tải phiên bản ${u.latest}… ${u.progress ? Math.round(u.progress) + '%' : ''}`;
@@ -1550,7 +1550,14 @@ if ($('#btnCheckUpdate')) $('#btnCheckUpdate').onclick = triggerManualUpdate;
   if (views[location.hash.slice(1)]) showView(location.hash.slice(1));
   if (innerWidth < 640) urlEl.placeholder = 'Dán link video, playlist…';
   urlEl.focus();
-  window.addEventListener('focus', () => { if (!urlEl.value && !document.activeElement?.closest('.card')) urlEl.focus(); });
+  let lastFocusCheck = Date.now();
+  window.addEventListener('focus', () => {
+    if (!urlEl.value && !document.activeElement?.closest('.card')) urlEl.focus();
+    if (Date.now() - lastFocusCheck > 20000) {
+      lastFocusCheck = Date.now();
+      api('/api/update/check', { apply: true }).then(() => pollUpdate()).catch(() => {});
+    }
+  });
   const q = new URLSearchParams(location.search).get('url');
   if (q) { urlEl.value = q; autosize(); analyze(); history.replaceState(null, '', '/'); }
 })();

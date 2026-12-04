@@ -1122,9 +1122,14 @@ def fetch_manifest():
     urls = [f'{UPDATE_URL}?t={int(time.time())}']
     if UPDATE_URL != FALLBACK_UPDATE_URL:
         urls.append(f'{FALLBACK_UPDATE_URL}?t={int(time.time())}')
+    hdrs = {
+        'User-Agent': f'yt-dlp-studio/{STUDIO_VERSION}',
+        'Cache-Control': 'no-cache, no-store',
+        'Pragma': 'no-cache',
+    }
     for i, u in enumerate(urls):
         try:
-            req = urllib.request.Request(u, headers={'User-Agent': f'yt-dlp-studio/{STUDIO_VERSION}'})
+            req = urllib.request.Request(u, headers=hdrs)
             with urllib.request.urlopen(req, timeout=15) as r:
                 return json.load(r)
         except Exception:
@@ -1191,8 +1196,18 @@ def check_update(apply_now=False):
                 set_update(status='latest', latest=latest, checked_at=int(time.time()))
                 return
             bundle = mac_app_bundle()
-            if not bundle or not os.access(bundle.parent, os.W_OK):
-                raise RuntimeError('Hãy kéo yt-dlp Studio vào thư mục Applications để tự cập nhật')
+            if not bundle:
+                raise RuntimeError('Không xác định được gói ứng dụng macOS hiện tại')
+            dest_bundle = bundle
+            if not os.access(bundle.parent, os.W_OK):
+                # Mở thẳng từ ổ .dmg chỉ đọc: tự cài bản mới vào /Applications (hoặc ~/Applications)
+                apps_dir = (
+                    Path('/Applications')
+                    if os.access('/Applications', os.W_OK)
+                    else (Path.home() / 'Applications')
+                )
+                apps_dir.mkdir(parents=True, exist_ok=True)
+                dest_bundle = apps_dir / 'yt-dlp Studio.app'
             APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
             tmp_zip = APP_DATA_DIR / f'update-{os.getpid()}.zip'
             stage = APP_DATA_DIR / f'update-stage-{os.getpid()}'
@@ -1221,13 +1236,20 @@ def check_update(apply_now=False):
                 raise RuntimeError('Gói cập nhật macOS không hợp lệ')
             with contextlib.suppress(OSError):
                 subprocess.run(['xattr', '-cr', str(new_bundle)], capture_output=True, timeout=15)
-            old_bundle = bundle.with_name(bundle.name + '.old')
-            shutil.rmtree(old_bundle, ignore_errors=True)
-            bundle.rename(old_bundle)
-            shutil.move(str(new_bundle), str(bundle))
-            shutil.rmtree(old_bundle, ignore_errors=True)
+                subprocess.run(
+                    ['codesign', '--force', '--deep', '--sign', '-', str(new_bundle)],
+                    capture_output=True, timeout=30)
+            if dest_bundle == bundle:
+                old_bundle = bundle.with_name(bundle.name + '.old')
+                shutil.rmtree(old_bundle, ignore_errors=True)
+                bundle.rename(old_bundle)
+                shutil.move(str(new_bundle), str(bundle))
+                shutil.rmtree(old_bundle, ignore_errors=True)
+            else:
+                shutil.rmtree(dest_bundle, ignore_errors=True)
+                shutil.move(str(new_bundle), str(dest_bundle))
             shutil.rmtree(stage, ignore_errors=True)
-            update_target['path'] = str(bundle / 'Contents' / 'MacOS' / Path(sys.executable).name)
+            update_target['path'] = str(dest_bundle / 'Contents' / 'MacOS' / Path(sys.executable).name)
             set_update(status='ready', progress=100, checked_at=int(time.time()))
             if apply_now and not has_active_jobs():
                 threading.Timer(0.3, restart_into_new_version).start()
@@ -1270,6 +1292,15 @@ def check_update(apply_now=False):
         update_lock.release()
 
 
+def _cleanup_after_boot(exe_dir, bundle):
+    for delay in (2, 5, 15):
+        time.sleep(delay)
+        if bundle:
+            shutil.rmtree(bundle.with_name(bundle.name + '.old'), ignore_errors=True)
+        else:
+            cleanup_old_binaries(exe_dir)
+
+
 def update_loop():
     if getattr(sys, 'frozen', False):
         exe_dir = Path(sys.executable).parent
@@ -1278,25 +1309,22 @@ def update_loop():
             if manager.autostart_supported() and manager.autostart_points_elsewhere():
                 manager.set_autostart(True)
         bundle = mac_app_bundle()
-        for delay in (2, 5, 15):  # bản cũ có thể chưa thoát hẳn ngay
-            time.sleep(delay)
-            if bundle:
-                shutil.rmtree(bundle.with_name(bundle.name + '.old'), ignore_errors=True)
-            else:
-                cleanup_old_binaries(exe_dir)
+        # Dọn file .old ở luồng phụ để không làm trễ 22 giây lần kiểm tra cập nhật đầu tiên lúc mở app!
+        threading.Thread(target=_cleanup_after_boot, args=(exe_dir, bundle), daemon=True).start()
+        time.sleep(1.2)
     else:
-        time.sleep(2)
+        time.sleep(1.5)
     while True:
-        check_update()
+        check_update(apply_now=True)
         if update['status'] == 'ready':
-            # Bắt buộc lên bản mới: chờ các lượt tải đang chạy xong (tối đa 30 phút) rồi tự khởi động lại
+            # Bắt buộc đồng bộ lên bản mới: rảnh thì khởi động lại ngay, đang tải video thì chờ xong (tối đa 30 phút)
             deadline = time.monotonic() + 30 * 60
             while has_active_jobs() and time.monotonic() < deadline:
-                time.sleep(10)
+                time.sleep(5)
             restart_into_new_version()
             return
-        # Lỗi mạng thì thử lại sau 1 phút, bình thường kiểm tra 2 phút một lần
-        time.sleep(60 if update['status'] == 'error' else 120)
+        # Kiểm tra liên tục 45 giây/lần (lỗi mạng thử lại sau 20 giây) để mọi máy tự lên bản mới tức thì
+        time.sleep(20 if update['status'] == 'error' else 45)
 
 
 def has_active_jobs():

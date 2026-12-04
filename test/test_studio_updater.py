@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+
+import hashlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+GUI_DIR = ROOT_DIR / 'gui'
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+if str(GUI_DIR) not in sys.path:
+    sys.path.insert(0, str(GUI_DIR))
+
+import server as studio_server
+
+
+class _FakeHTTPResponse(io.BytesIO):
+    def __init__(self, payload: bytes, headers: dict | None = None):
+        super().__init__(payload)
+        self.headers = headers or {'Content-Length': str(len(payload))}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+class TestStudioUpdater(unittest.TestCase):
+    def setUp(self):
+        self._orig_update = dict(studio_server.update)
+        self._orig_target = dict(studio_server.update_target)
+        studio_server.update.update(
+            status='idle', latest=None, notes='', progress=0, error=None, checked_at=0,
+        )
+        studio_server.update_target['path'] = None
+
+    def tearDown(self):
+        studio_server.update.clear()
+        studio_server.update.update(self._orig_update)
+        studio_server.update_target.clear()
+        studio_server.update_target.update(self._orig_target)
+
+    def test_fetch_manifest_uses_no_cache_and_fallback(self):
+        seen_requests = []
+
+        def fake_urlopen(req, timeout=15):
+            seen_requests.append(req)
+            if len(seen_requests) == 1:
+                raise OSError('primary edge offline')
+            body = json.dumps({'version': '9.9.9'}).encode('utf-8')
+            return _FakeHTTPResponse(body)
+
+        with mock.patch.object(studio_server.urllib.request, 'urlopen', side_effect=fake_urlopen):
+            data = studio_server.fetch_manifest()
+
+        self.assertEqual(data['version'], '9.9.9')
+        self.assertEqual(len(seen_requests), 2)
+        first_headers = {k.lower(): v for k, v in seen_requests[0].header_items()}
+        self.assertIn('no-store', first_headers.get('cache-control', ''))
+        self.assertEqual(first_headers.get('pragma'), 'no-cache')
+        self.assertIn('t=', seen_requests[0].full_url)
+
+    def test_windows_frozen_update_renames_versioned_exe_and_restarts(self):
+        payload = b'MZ-NEW-STUDIO-BINARY'
+        sha = hashlib.sha256(payload).hexdigest()
+        manifest = {
+            'version': '9.9.9',
+            'notes': 'Instant sync test',
+            'url': 'https://ytdlp.luangroup.asia/yt-dlp-studio.exe',
+            'sha256': sha,
+            'size': len(payload),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_exe = Path(tmp) / 'yt-dlp-studio-1.6.3.exe'
+            old_exe.write_bytes(b'MZ-OLD')
+            timers = []
+
+            class FakeTimer:
+                def __init__(self, delay, fn):
+                    self.delay = delay
+                    self.fn = fn
+                    timers.append(self)
+
+                def start(self):
+                    pass
+
+            with (
+                mock.patch.object(studio_server, 'fetch_manifest', return_value=manifest),
+                mock.patch.object(
+                    studio_server.urllib.request, 'urlopen',
+                    side_effect=lambda req, timeout=90: _FakeHTTPResponse(payload),
+                ),
+                mock.patch.object(studio_server.sys, 'frozen', True, create=True),
+                mock.patch.object(studio_server.sys, 'platform', 'win32'),
+                mock.patch.object(studio_server.sys, 'executable', str(old_exe)),
+                mock.patch.object(studio_server, 'has_active_jobs', return_value=False),
+                mock.patch.object(studio_server.threading, 'Timer', FakeTimer),
+            ):
+                studio_server.check_update(apply_now=True)
+
+            expected_new = Path(tmp) / 'yt-dlp-studio-9.9.9.exe'
+            self.assertEqual(studio_server.update['status'], 'ready')
+            self.assertEqual(studio_server.update_target['path'], str(expected_new))
+            self.assertTrue(expected_new.is_file())
+            self.assertEqual(expected_new.read_bytes(), payload)
+            self.assertEqual(len(timers), 1)
+            self.assertIs(timers[0].fn, studio_server.restart_into_new_version)
+
+    def test_windows_frozen_update_rejects_bad_sha256(self):
+        payload = b'CORRUPTED-BINARY'
+        manifest = {
+            'version': '9.9.9',
+            'url': 'https://ytdlp.luangroup.asia/yt-dlp-studio.exe',
+            'sha256': '0' * 64,
+            'size': len(payload),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_exe = Path(tmp) / 'yt-dlp-studio-1.6.3.exe'
+            old_exe.write_bytes(b'MZ-SAFE')
+
+            with (
+                mock.patch.object(studio_server, 'fetch_manifest', return_value=manifest),
+                mock.patch.object(
+                    studio_server.urllib.request, 'urlopen',
+                    side_effect=lambda req, timeout=90: _FakeHTTPResponse(payload),
+                ),
+                mock.patch.object(studio_server.sys, 'frozen', True, create=True),
+                mock.patch.object(studio_server.sys, 'platform', 'win32'),
+                mock.patch.object(studio_server.sys, 'executable', str(old_exe)),
+            ):
+                studio_server.check_update(apply_now=True)
+
+            self.assertEqual(studio_server.update['status'], 'error')
+            self.assertEqual(old_exe.read_bytes(), b'MZ-SAFE')
+
+    def test_macos_readonly_dmg_installs_into_applications(self):
+        payload = b'PK-MAC-ZIP'
+        sha = hashlib.sha256(payload).hexdigest()
+        manifest = {
+            'version': '9.9.9',
+            'macos': {
+                'url': 'https://ytdlp.luangroup.asia/yt-dlp-studio-macos.zip',
+                'sha256': sha,
+                'size': len(payload),
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            dmg_bundle = tmp_root / 'Volumes' / 'yt-dlp Studio' / 'yt-dlp Studio.app'
+            dmg_exe = dmg_bundle / 'Contents' / 'MacOS' / 'yt-dlp-studio'
+            dmg_exe.parent.mkdir(parents=True, exist_ok=True)
+            dmg_exe.write_bytes(b'OLD-MAC')
+            fake_home = tmp_root / 'home'
+            fake_app_data = tmp_root / 'appdata'
+
+            def fake_access(path, mode):
+                p_str = str(path)
+                if 'Volumes' in p_str or p_str in ('/Applications', '\\Applications'):
+                    return False
+                return os.path.exists(path)
+
+            def fake_run(cmd, *args, **kwargs):
+                if cmd[0] == 'ditto':
+                    stage_dir = Path(cmd[-1])
+                    staged_bin = stage_dir / 'yt-dlp Studio.app' / 'Contents' / 'MacOS' / 'yt-dlp-studio'
+                    staged_bin.parent.mkdir(parents=True, exist_ok=True)
+                    staged_bin.write_bytes(b'NEW-MAC')
+                return subprocess.CompletedProcess(cmd, 0)
+
+            import subprocess
+            with (
+                mock.patch.object(studio_server, 'fetch_manifest', return_value=manifest),
+                mock.patch.object(
+                    studio_server.urllib.request, 'urlopen',
+                    side_effect=lambda req, timeout=120: _FakeHTTPResponse(payload),
+                ),
+                mock.patch.object(studio_server.sys, 'frozen', True, create=True),
+                mock.patch.object(studio_server.sys, 'platform', 'darwin'),
+                mock.patch.object(studio_server.platform, 'machine', return_value='arm64'),
+                mock.patch.object(studio_server.sys, 'executable', str(dmg_exe)),
+                mock.patch.object(studio_server, 'mac_app_bundle', return_value=dmg_bundle),
+                mock.patch.object(studio_server, 'APP_DATA_DIR', fake_app_data),
+                mock.patch.object(studio_server.Path, 'home', return_value=fake_home),
+                mock.patch.object(studio_server.os, 'access', side_effect=fake_access),
+                mock.patch.object(studio_server.subprocess, 'run', side_effect=fake_run),
+                mock.patch.object(studio_server, 'has_active_jobs', return_value=True),
+            ):
+                studio_server.check_update(apply_now=True)
+
+            installed_bin = (
+                fake_home / 'Applications' / 'yt-dlp Studio.app' / 'Contents' / 'MacOS' / 'yt-dlp-studio'
+            )
+            self.assertEqual(studio_server.update['status'], 'ready')
+            self.assertTrue(installed_bin.is_file())
+            self.assertEqual(installed_bin.read_bytes(), b'NEW-MAC')
+            self.assertEqual(studio_server.update_target['path'], str(installed_bin))
+
+
+if __name__ == '__main__':
+    unittest.main()
