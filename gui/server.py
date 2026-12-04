@@ -3,12 +3,14 @@
 Chạy: python gui/server.py  (mở http://127.0.0.1:8765 trong trình duyệt)
 """
 import contextlib
+import gzip
 import hashlib
 import hmac
 import html
 import json
 import mimetypes
 import os
+import platform
 import re
 import shutil
 import socket
@@ -29,9 +31,13 @@ if (getattr(sys, 'frozen', False) and '--after-update' in sys.argv
     # Bản cũ (<= 1.2.0) khởi động lại mà không reset môi trường PyInstaller, nên tiến trình này
     # đang dùng chung thư mục tạm của bản cũ (sẽ bị xoá khi bản cũ thoát). Chạy lại một bản sạch.
     # YTDLP_STUDIO_CLEAN đánh dấu bản đã sạch (PyInstaller tự xoá biến PYINSTALLER_RESET_ENVIRONMENT).
+    _spawn_kw = (
+        {'creationflags': subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == 'nt' else {'start_new_session': True}
+    )
     subprocess.Popen([sys.executable, *sys.argv[1:]], close_fds=True,
                      env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1', YTDLP_STUDIO_CLEAN='1'),
-                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+                     **_spawn_kw)
     sys.exit(0)
 
 if getattr(sys, 'frozen', False):
@@ -49,15 +55,25 @@ import manager  # noqa: E402
 from studio_version import FALLBACK_UPDATE_URL, STUDIO_VERSION, UPDATE_URL  # noqa: E402
 
 BOOT_TIME = time.monotonic()
-# Máy nào có ổ D thì lưu ở D, không thì vào thư mục Downloads của người dùng
-DEFAULT_FOLDER = r'D:\Downloads\yt-dlp' if os.path.isdir('D:\\') else str(Path.home() / 'Downloads' / 'yt-dlp')
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+if sys.platform == 'darwin':
+    for _p in ('/opt/homebrew/bin', '/usr/local/bin'):
+        if os.path.isdir(_p) and _p not in os.environ.get('PATH', '').split(os.pathsep):
+            os.environ['PATH'] = _p + os.pathsep + os.environ.get('PATH', '')
+    APP_DATA_DIR = Path.home() / 'Library' / 'Application Support' / 'yt-dlp-studio'
+    DEFAULT_FOLDER = str(Path.home() / 'Downloads' / 'yt-dlp')
+else:
+    APP_DATA_DIR = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'yt-dlp-studio'
+    # Máy nào có ổ D thì lưu ở D, không thì vào thư mục Downloads của người dùng
+    DEFAULT_FOLDER = r'D:\Downloads\yt-dlp' if os.path.isdir('D:\\') else str(Path.home() / 'Downloads' / 'yt-dlp')
 PORT = int(os.environ.get('YTDLP_STUDIO_PORT') or 8765)  # đổi cổng chỉ để chạy thử
 # Bộ công cụ đi kèm (ffmpeg, ffprobe, deno): máy nào chưa có thì app tự tải về một lần
-TOOLS_DIR = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'yt-dlp-studio' / 'tools'
+TOOLS_DIR = APP_DATA_DIR / 'tools'
 TOOLS_URL = 'https://github.com/luanlengoc1991-art/yt-dlp/releases/download/studio-tools-v1/studio-tools-win64.zip'
 TOOLS_SHA256 = '400d1c1b538b8f0d9d3ff096bcd0022b59e53b10e22d98cecaee6db4f79cf8a7'
 TOOLS_SIZE = 120366298
-if (TOOLS_DIR / 'ffmpeg.exe').is_file():
+MAC_TOOLS_BASE = 'https://github.com/luanlengoc1991-art/yt-dlp/releases/download/studio-tools-v1'
+if (TOOLS_DIR / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')).is_file():
     os.environ['PATH'] = str(TOOLS_DIR) + os.pathsep + os.environ.get('PATH', '')
 
 
@@ -147,9 +163,78 @@ if tools['status'] == 'ready':
     tools_ready.set()
 
 
+def ensure_macos_tools():
+    """Tải ffmpeg + ffprobe + deno cho macOS (Apple Silicon / Intel) lần đầu mở app."""
+    import zipfile
+    is_arm = platform.machine().lower() in ('arm64', 'aarch64')
+    zip_name = 'studio-tools-macos-arm64.zip' if is_arm else 'studio-tools-macos-x64.zip'
+    ff_arch = 'darwin-arm64' if is_arm else 'darwin-x64'
+    deno_arch = 'aarch64-apple-darwin' if is_arm else 'x86_64-apple-darwin'
+    for attempt in range(3):
+        tmp = TOOLS_DIR.with_name('tools-macos.zip')
+        staging = TOOLS_DIR.with_name('tools-new')
+        try:
+            tools.update(status='downloading', progress=5, error=None)
+            TOOLS_DIR.parent.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(staging, ignore_errors=True)
+            staging.mkdir(parents=True, exist_ok=True)
+            try:
+                req = urllib.request.Request(
+                    f'{MAC_TOOLS_BASE}/{zip_name}',
+                    headers={'User-Agent': f'yt-dlp-studio/{STUDIO_VERSION}'})
+                with urllib.request.urlopen(req, timeout=90) as resp, open(tmp, 'wb') as out:
+                    total = int(resp.headers.get('Content-Length') or 65_000_000)
+                    done = 0
+                    while chunk := resp.read(1 << 16):
+                        out.write(chunk)
+                        done += len(chunk)
+                        tools['progress'] = min(95, max(5, done * 95 // max(1, total)))
+                with zipfile.ZipFile(tmp) as zf:
+                    zf.extractall(staging)
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                for idx, name in enumerate(('ffmpeg', 'ffprobe')):
+                    url = f'https://github.com/eugeneware/ffmpeg-static/releases/latest/download/{name}-{ff_arch}.gz'
+                    req = urllib.request.Request(url, headers={'User-Agent': f'yt-dlp-studio/{STUDIO_VERSION}'})
+                    with urllib.request.urlopen(req, timeout=90) as r, gzip.GzipFile(fileobj=r) as gz, open(staging / name, 'wb') as out:
+                        shutil.copyfileobj(gz, out)
+                    tools['progress'] = 35 * (idx + 1)
+                durl = f'https://github.com/denoland/deno/releases/latest/download/deno-{deno_arch}.zip'
+                req = urllib.request.Request(durl, headers={'User-Agent': f'yt-dlp-studio/{STUDIO_VERSION}'})
+                with urllib.request.urlopen(req, timeout=90) as r, open(tmp, 'wb') as out:
+                    shutil.copyfileobj(r, out)
+                with zipfile.ZipFile(tmp) as zf:
+                    zf.extract('deno', staging)
+                tmp.unlink(missing_ok=True)
+                tools['progress'] = 95
+            for b in ('ffmpeg', 'ffprobe', 'deno'):
+                bp = staging / b
+                if bp.is_file():
+                    os.chmod(bp, 0o755)
+            with contextlib.suppress(OSError):
+                subprocess.run(['xattr', '-cr', str(staging)], capture_output=True, timeout=10)
+            shutil.rmtree(TOOLS_DIR, ignore_errors=True)
+            staging.rename(TOOLS_DIR)
+            if str(TOOLS_DIR) not in os.environ.get('PATH', '').split(os.pathsep):
+                os.environ['PATH'] = str(TOOLS_DIR) + os.pathsep + os.environ.get('PATH', '')
+            detect_tools()
+            tools.update(status='ready', progress=100, error=None)
+            break
+        except Exception as e:
+            tools.update(status='error', error=str(e))
+            tmp.unlink(missing_ok=True)
+            shutil.rmtree(staging, ignore_errors=True)
+            time.sleep(5 * (attempt + 1))
+    tools_ready.set()
+
+
 def ensure_tools():
     """Tải ffmpeg + deno về TOOLS_DIR nếu máy chưa có, kiểm sha256 rồi giải nén."""
     if tools_ready.is_set():
+        return
+    if sys.platform == 'darwin':
+        ensure_macos_tools()
         return
     if sys.platform != 'win32':
         tools['status'] = 'ready'
@@ -196,12 +281,14 @@ def ensure_tools():
 
 QUALITIES = {'best', '2160', '1440', '1080', '720', '480', '360'}
 AUDIO_FORMATS = {'mp3', 'm4a', 'best'}
-COOKIE_BROWSERS = {'chrome', 'edge', 'firefox', 'brave', 'opera', 'vivaldi'}
+COOKIE_BROWSERS = {'chrome', 'edge', 'firefox', 'brave', 'opera', 'vivaldi', 'safari'}
 
 # ---------------------------------------------------------------- Cấu hình truy cập từ xa
-# studio-config.json nằm cạnh file exe. Có "tunnel" thì app chạy nền liên tục và tự bật cloudflared;
-# mọi truy cập qua tên miền đều phải đăng nhập bằng mật khẩu.
-CONFIG_PATH = (Path(sys.executable).parent if getattr(sys, 'frozen', False) else BASE_DIR.parent) / 'studio-config.json'
+# studio-config.json nằm cạnh file exe (Windows) hoặc Application Support (macOS).
+if sys.platform == 'darwin' and getattr(sys, 'frozen', False):
+    CONFIG_PATH = APP_DATA_DIR / 'studio-config.json'
+else:
+    CONFIG_PATH = (Path(sys.executable).parent if getattr(sys, 'frozen', False) else BASE_DIR.parent) / 'studio-config.json'
 THUMB_DIR = CONFIG_PATH.parent / 'cache' / 'thumbs'
 
 
@@ -213,6 +300,7 @@ def load_config():
 
 
 def save_config(cfg):
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8')
 
 
@@ -577,6 +665,19 @@ def prune_deleted_jobs():
                 job['filepath'] = next(reversed(alive.values()))
 
 
+def reveal_path(target):
+    norm = os.path.normpath(target)
+    if sys.platform == 'darwin':
+        subprocess.Popen(['open', '-R', norm] if os.path.isfile(norm) else ['open', norm])
+    elif os.name == 'nt':
+        if os.path.isfile(norm):
+            subprocess.Popen(['explorer', '/select,', norm])
+        else:
+            os.startfile(norm)
+    else:
+        subprocess.Popen(['xdg-open', norm if os.path.isdir(norm) else os.path.dirname(norm)])
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'yt-dlp-studio'
 
@@ -716,7 +817,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({'ok': True, 'path': new.relative_to(Path(root).resolve()).as_posix()})
 
             if path == '/api/library/reveal':
-                subprocess.Popen(['explorer', '/select,', str(targets()[0])])
+                reveal_path(str(targets()[0]))
                 return self.send_json({'ok': True})
 
             if path == '/api/library/cleanup':
@@ -728,9 +829,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/settings':
                 cfg = load_config()
                 if 'download_folder' in data:
-                    folder = str(data['download_folder'] or '').strip()
+                    folder = os.path.expanduser(str(data['download_folder'] or '').strip())
                     if not folder or not os.path.isabs(folder):
-                        return self.send_json({'error': 'Hãy nhập đường dẫn đầy đủ, ví dụ D:\\Downloads\\yt-dlp'}, 400)
+                        ex = '~/Downloads/yt-dlp' if sys.platform == 'darwin' else 'D:\\Downloads\\yt-dlp'
+                        return self.send_json({'error': f'Hãy nhập đường dẫn đầy đủ, ví dụ {ex}'}, 400)
                     if reason := manager.unsafe_folder(folder):
                         return self.send_json({'error': reason}, 400)
                     os.makedirs(folder, exist_ok=True)
@@ -842,6 +944,7 @@ class Handler(BaseHTTPRequestHandler):
                 'ffmpeg': HAS_FFMPEG,
                 'tools': tools,
                 'app_path': sys.executable if getattr(sys, 'frozen', False) else None,
+                'platform': sys.platform,
                 'is_remote': self.is_remote(),
             })
         elif path == '/api/config':
@@ -851,6 +954,7 @@ class Handler(BaseHTTPRequestHandler):
                 'tools': tools,
                 'default_folder': download_folder(),
                 'studio_version': STUDIO_VERSION,
+                'platform': sys.platform,
                 'remote': self.is_remote(),
             })
         elif path == '/api/update':
@@ -976,10 +1080,7 @@ class Handler(BaseHTTPRequestHandler):
                 target = data['folder']
             if not target or not os.path.exists(target):
                 return self.send_json({'error': 'Thư mục chưa tồn tại (chưa tải gì vào đây)'}, 404)
-            if os.path.isfile(target):
-                subprocess.Popen(['explorer', '/select,', os.path.normpath(target)])
-            else:
-                os.startfile(os.path.normpath(target))
+            reveal_path(target)
             self.send_json({'ok': True})
 
         else:
@@ -1021,6 +1122,12 @@ VERSIONED_NAME = re.compile(r'yt-dlp-studio-\d+(?:\.\d+)+\.exe', re.IGNORECASE)
 update_target = {'path': None}
 
 
+def mac_app_bundle():
+    if sys.platform != 'darwin' or not getattr(sys, 'frozen', False):
+        return None
+    return next((p for p in Path(sys.executable).resolve().parents if p.suffix == '.app'), None)
+
+
 def cleanup_old_binaries(folder):
     with contextlib.suppress(OSError):
         for f in Path(folder).glob('yt-dlp-studio*.old*.exe'):
@@ -1060,6 +1167,55 @@ def check_update(apply_now=False):
                         if apply_now and not has_active_jobs():
                             threading.Timer(0.3, restart_into_new_version).start()
                         return
+            return
+
+        if sys.platform == 'darwin':
+            is_arm = platform.machine().lower() in ('arm64', 'aarch64')
+            pkg = manifest.get('macos' if is_arm else 'macos_intel') or manifest.get('macos')
+            if not pkg or not pkg.get('url'):
+                set_update(status='latest', latest=latest, checked_at=int(time.time()))
+                return
+            bundle = mac_app_bundle()
+            if not bundle or not os.access(bundle.parent, os.W_OK):
+                raise RuntimeError('Hãy kéo yt-dlp Studio vào thư mục Applications để tự cập nhật')
+            APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+            tmp_zip = APP_DATA_DIR / f'update-{os.getpid()}.zip'
+            stage = APP_DATA_DIR / f'update-stage-{os.getpid()}'
+            shutil.rmtree(stage, ignore_errors=True)
+            set_update(status='downloading', progress=0)
+            req = urllib.request.Request(pkg['url'], headers={'User-Agent': f'yt-dlp-studio/{STUDIO_VERSION}'})
+            digest = hashlib.sha256()
+            with urllib.request.urlopen(req, timeout=120) as r, open(tmp_zip, 'wb') as out:
+                total = int(r.headers.get('Content-Length') or pkg.get('size') or 0)
+                done = 0
+                while chunk := r.read(1 << 16):
+                    out.write(chunk)
+                    digest.update(chunk)
+                    done += len(chunk)
+                    if total:
+                        set_update(progress=done / total * 100)
+            if pkg.get('sha256') and digest.hexdigest().lower() != pkg['sha256'].lower():
+                tmp_zip.unlink(missing_ok=True)
+                raise ValueError('File cập nhật bị lỗi (sai mã kiểm tra), sẽ thử lại sau')
+            stage.mkdir(parents=True, exist_ok=True)
+            subprocess.run(['ditto', '-x', '-k', str(tmp_zip), str(stage)], check=True, timeout=60)
+            tmp_zip.unlink(missing_ok=True)
+            new_bundle = next(stage.glob('*.app'), None)
+            if not new_bundle:
+                shutil.rmtree(stage, ignore_errors=True)
+                raise RuntimeError('Gói cập nhật macOS không hợp lệ')
+            with contextlib.suppress(OSError):
+                subprocess.run(['xattr', '-cr', str(new_bundle)], capture_output=True, timeout=15)
+            old_bundle = bundle.with_name(bundle.name + '.old')
+            shutil.rmtree(old_bundle, ignore_errors=True)
+            bundle.rename(old_bundle)
+            shutil.move(str(new_bundle), str(bundle))
+            shutil.rmtree(old_bundle, ignore_errors=True)
+            shutil.rmtree(stage, ignore_errors=True)
+            update_target['path'] = str(bundle / 'Contents' / 'MacOS' / Path(sys.executable).name)
+            set_update(status='ready', progress=100, checked_at=int(time.time()))
+            if apply_now and not has_active_jobs():
+                threading.Timer(0.3, restart_into_new_version).start()
             return
 
         exe = Path(sys.executable)
@@ -1106,9 +1262,13 @@ def update_loop():
         with contextlib.suppress(OSError):
             if manager.autostart_supported() and manager.autostart_points_elsewhere():
                 manager.set_autostart(True)
+        bundle = mac_app_bundle()
         for delay in (2, 5, 15):  # bản cũ có thể chưa thoát hẳn ngay
             time.sleep(delay)
-            cleanup_old_binaries(exe_dir)
+            if bundle:
+                shutil.rmtree(bundle.with_name(bundle.name + '.old'), ignore_errors=True)
+            else:
+                cleanup_old_binaries(exe_dir)
     else:
         time.sleep(2)
     while True:
@@ -1131,7 +1291,10 @@ def has_active_jobs():
 
 def restart_into_new_version():
     keep = [a for a in sys.argv[1:] if a in ('--background', '--no-browser')]
-    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt' else 0
+    spawn_kw = (
+        {'creationflags': subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == 'nt' else {'start_new_session': True}
+    )
     if getattr(sys, 'frozen', False):
         # PYINSTALLER_RESET_ENVIRONMENT: bản mới tự giải nén riêng, không dùng thư mục tạm của bản này
         exe = update_target['path'] or sys.executable
@@ -1140,7 +1303,7 @@ def restart_into_new_version():
         cmd = [sys.executable, str(Path(__file__).resolve()), '--after-update', *keep]
     subprocess.Popen(cmd, close_fds=True,
                      env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1', YTDLP_STUDIO_CLEAN='1'),
-                     creationflags=flags)
+                     **spawn_kw)
     stop_tunnel()
     threading.Timer(0.5, lambda: os._exit(0)).start()
 
@@ -1163,7 +1326,7 @@ def start_tunnel(port):
     def loop():
         while not tunnel['stop']:
             tunnel['proc'] = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                              creationflags=subprocess.CREATE_NO_WINDOW)
+                                              creationflags=NO_WINDOW)
             tunnel['proc'].wait()
             time.sleep(10)
 
@@ -1221,6 +1384,13 @@ def find_port(start=PORT):
 
 
 def find_browser():
+    if sys.platform == 'darwin':
+        candidates = [
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        ]
+        return next((p for p in candidates if os.path.isfile(p)), None)
     candidates = [
         os.path.expandvars(r'%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe'),
         os.path.expandvars(r'%ProgramFiles%\Microsoft\Edge\Application\msedge.exe'),
@@ -1290,19 +1460,21 @@ def native_window(url):
         return False
     try:
         icon = None
-        base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
-        for cand in (base / 'devscripts' / 'logo.ico', base / 'logo.ico'):
-            if cand.is_file():
-                icon = str(cand)
-                break
+        if os.name == 'nt':
+            base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
+            for cand in (base / 'devscripts' / 'logo.ico', base / 'logo.ico'):
+                if cand.is_file():
+                    icon = str(cand)
+                    break
         title = f'yt-dlp Studio {STUDIO_VERSION}'
         win = webview.create_window(title, url, width=1440, height=940, min_size=(960, 640),
                                     maximized=True, background_color='#0b0d12', text_select=True)
-        # thanh tiêu đề tối theo giao diện (Windows 10 2004+ / 11)
-        win.events.shown += lambda: threading.Thread(target=dark_titlebar, args=(title,), daemon=True).start()
-        # gui='edgechromium': WebView2; private_mode=False giữ cookie đăng nhập giữa các lần mở
-        webview.start(gui='edgechromium', private_mode=False, icon=icon,
-                      storage_path=str(Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'yt-dlp-studio' / 'webview'))
+        if os.name == 'nt':
+            win.events.shown += lambda: threading.Thread(target=dark_titlebar, args=(title,), daemon=True).start()
+        start_kw = {'private_mode': False, 'icon': icon, 'storage_path': str(APP_DATA_DIR / 'webview')}
+        if os.name == 'nt':
+            start_kw['gui'] = 'edgechromium'
+        webview.start(**start_kw)
         return True
     except Exception as e:
         print('Không mở được cửa sổ riêng, dùng trình duyệt:', e)
@@ -1314,7 +1486,10 @@ def open_window(url):
     browser = find_browser()
     if browser:
         subprocess.Popen([browser, f'--app={url}', '--start-maximized', '--new-window'])
-        threading.Thread(target=maximize_window, args=('yt-dlp Studio',), daemon=False).start()
+        if os.name == 'nt':
+            threading.Thread(target=maximize_window, args=('yt-dlp Studio',), daemon=False).start()
+    elif sys.platform == 'darwin':
+        subprocess.Popen(['open', url])
     else:
         webbrowser.open(url)
 
@@ -1347,6 +1522,12 @@ def main():
             # App khác bật nền với stdout là NUL / ống: Windows dùng cp1252, in chữ "đ" làm sập app.
             with contextlib.suppress(Exception):
                 getattr(sys, name).reconfigure(encoding='utf-8', errors='replace')
+
+    if '--smoke-test' in sys.argv:
+        if not (BASE_DIR / 'index.html').is_file() or not (BASE_DIR / 'login.html').is_file():
+            raise RuntimeError(f'Missing GUI HTML in {BASE_DIR}')
+        print(f'yt-dlp-studio {STUDIO_VERSION} ({YTDLP_VERSION}) on {sys.platform}/{platform.machine()}')
+        return
 
     if '--set-password' in sys.argv:
         # yt-dlp-studio.exe --set-password "mật khẩu mới"
