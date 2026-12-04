@@ -55,7 +55,7 @@
   .logo svg { width: 20px; height: 20px; }
   .brand b { font-size: 18px; letter-spacing: -.01em; }
   .brand small { display: block; color: var(--muted); font-size: 12px; margin-top: -2px; }
-  .pills { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .pill {
     font-size: 12px; color: var(--muted); border: 1px solid var(--line); background: var(--panel);
     padding: 5px 11px; border-radius: 999px; display: inline-flex; align-items: center; gap: 6px;
@@ -111,6 +111,7 @@
     background: rgba(255,92,108,.09); border: 1px solid rgba(255,92,108,.35); color: #ffb3bb; display: none; word-break: break-word;
   }
   .error.show { display: block; }
+  .err-acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
 
   /* Preview card */
   .card {
@@ -393,7 +394,7 @@
   /* Hộp thoại */
   .modal { position: fixed; inset: 0; z-index: 20; background: rgba(3,6,4,.8); backdrop-filter: blur(6px); display: grid; place-items: center; padding: 20px; animation: fade .2s ease; }
   @keyframes fade { from { opacity: 0; } }
-  .modal-box { width: 100%; max-width: 440px; background: var(--panel); border: 1px solid var(--line-2); border-radius: 18px; padding: 22px; box-shadow: 0 30px 80px rgba(0,0,0,.6); animation: rise .25s ease; }
+  .modal-box { width: 100%; max-width: 440px; background: var(--panel); border: 1px solid var(--line-2); border-radius: 18px; padding: 22px; box-shadow: 0 30px 80px rgba(0,0,0,.6); animation: rise .2s ease; }
   .modal-box.wide { max-width: 980px; padding: 0; overflow: hidden; background: #000; }
   .modal-box h3 { margin: 0 0 6px; font-size: 18px; }
   .modal-box p { color: var(--muted); margin: 0 0 16px; font-size: 14px; word-break: break-word; }
@@ -486,7 +487,7 @@
   @media (max-width: 640px) {
     .wrap { padding: 14px 14px 40px; }
     header { row-gap: 14px; margin-bottom: 18px; }
-    .brand small, .hint, #pillFfmpeg { display: none; }
+    .brand small, .hint, #pillFfmpeg, #pillStudio { display: none; }
     .brand b { font-size: 19px; }
     header .tabs { justify-self: stretch; display: flex; }
     .tabs button { flex: 1; justify-content: center; padding: 8px 6px; }
@@ -520,6 +521,16 @@
   .brand b { font-weight: 600; font-size: 20px; letter-spacing: -.02em; }
   .logo { background: var(--grad); border-radius: 999px; box-shadow: 0 8px 28px rgba(21,164,207,.28); }
   .pill { background: rgba(25,25,25,.75); border-color: var(--line-2); border-radius: 999px; }
+  .pill.upd-btn {
+    color: var(--text); border-color: rgba(47,234,116,.48);
+    background: linear-gradient(135deg, rgba(21,164,207,.16), rgba(47,234,116,.16));
+    font-weight: 600; padding: 5px 13px; transition: all .2s;
+  }
+  .pill.upd-btn svg { width: 13px; height: 13px; color: var(--accent); flex: none; }
+  .pill.upd-btn:hover { border-color: var(--accent); box-shadow: 0 0 18px rgba(47,234,116,.24); filter: brightness(1.08); }
+  .pill.upd-btn.is-busy svg { animation: rot .8s linear infinite; }
+  .pill.upd-btn.is-ready { background: var(--grad); border-color: transparent; color: var(--ink); font-weight: 700; box-shadow: 0 6px 22px rgba(47,234,116,.38); }
+  .pill.upd-btn.is-ready svg { color: var(--ink); }
   .tabs { background: rgba(18,18,18,.8); border-color: var(--line-2); }
   .tabs button.on { background: #262626; box-shadow: none; }
   .tabs button.on svg { color: #2fea74; }
@@ -603,7 +614,11 @@
       <a class="pill link getapp" id="pillGetApp" hidden href="/tai-app" target="_blank" rel="noopener" title="Tải yt-dlp Studio về máy tính Windows">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>Tải app Windows</a>
       <span class="pill link" id="pillLogout" hidden title="Đăng xuất khỏi thiết bị này">Đăng xuất</span>
-      <span class="pill link" id="pillStudio" title="Bấm để kiểm tra bản mới">Studio</span>
+      <span class="pill link" id="pillStudio" title="Phiên bản đang chạy · bấm để kiểm tra cập nhật">Studio</span>
+      <button class="pill link upd-btn local-only" id="btnCheckUpdate" type="button" title="Kiểm tra và cập nhật lên phiên bản mới nhất ngay">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        <span id="lblUpdateBtn">Cập nhật phiên bản</span>
+      </button>
     </div>
   </header>
 
@@ -618,14 +633,14 @@
   <section class="hero">
     <div class="hero-head">
       <h1>Dán link, <em>tải về ngay</em></h1>
-      <span>YouTube · TikTok · Facebook · Instagram · X · SoundCloud và hơn 1.800 trang · hỗ trợ playlist và nhiều link</span>
+      <span>YouTube · TikTok · Vimeo · Facebook · Instagram · X · SoundCloud và hơn 1.800 trang · hỗ trợ playlist và nhiều link</span>
     </div>
 
     <div class="search" id="search">
       <div class="icon">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
       </div>
-      <textarea id="url" rows="1" placeholder="Dán link video, playlist… (YouTube, TikTok, Facebook, Instagram, X, SoundCloud…)" spellcheck="false" autofocus></textarea>
+      <textarea id="url" rows="1" placeholder="Dán link video, playlist… (YouTube, TikTok, Vimeo, Facebook, Instagram, X, SoundCloud…)" spellcheck="false" autofocus></textarea>
       <button class="btn btn-ghost" id="btnPaste" title="Dán từ clipboard">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
         Dán
@@ -810,9 +825,27 @@ const label = h => h >= 2160 ? '4K' : h >= 1440 ? '2K' : h + 'p';
 
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
-  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2400);
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2800);
 }
-function showError(msg) { const e = $('#error'); e.textContent = msg || ''; e.classList.toggle('show', !!msg); }
+function showError(msg) {
+  const e = $('#error');
+  if (!msg) { e.innerHTML = ''; e.classList.remove('show'); return; }
+  const needAuth = /logged-in|--cookies|sign in|login required/i.test(msg);
+  e.innerHTML = `<div>${esc(msg)}</div>` + (needAuth && !state.config.remote ? `
+    <div class="err-acts">
+      <span style="color:var(--muted);font-size:13px">Video riêng tư cần đăng nhập trình duyệt:</span>
+      <button type="button" class="btn btn-ghost btn-sm" data-cookie-retry="chrome">Thử với Cookie Chrome</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-cookie-retry="edge">Thử với Cookie Edge</button>
+    </div>` : '');
+  e.classList.add('show');
+}
+$('#error').addEventListener('click', e => {
+  const b = e.target.closest('[data-cookie-retry]');
+  if (!b) return;
+  localStorage.cookies = b.dataset.cookieRetry;
+  toast('Đang đọc lại bằng cookie từ ' + b.dataset.cookieRetry.toUpperCase() + '…');
+  analyze();
+});
 
 const parseUrls = text => [...new Set(text.split(/[\s,]+/).map(s => s.trim()).filter(s => /^https?:\/\//i.test(s)))];
 
@@ -848,7 +881,7 @@ async function analyze() {
   $('#result').innerHTML = `<div class="card skeleton"><div class="preview"><div class="thumb"></div>
     <div class="meta"><div class="bar" style="width:85%"></div><div class="bar" style="width:55%"></div><div class="bar" style="width:35%;margin-top:10px"></div></div></div></div>`;
   try {
-    const info = await api('/api/info', { url: urls[0] });
+    const info = await api('/api/info', { url: urls[0], cookies_browser: localStorage.cookies || '' });
     if (token !== analyzing) return;
     state.info = info; renderPreview(info);
   } catch (err) {
@@ -1281,10 +1314,11 @@ async function loadSettings() {
   const local = !s.is_remote;
   const dot = (ok, on, off) => `<span class="state"><span class="dot ${ok ? 'ok' : 'warn'}"></span>${ok ? on : off}</span>`;
   const lockNote = '<span class="state" style="color:var(--dim)">Chỉ đổi được trên máy tính</span>';
+  const curCookie = localStorage.cookies || '';
   $('#settings').innerHTML = `
     <div class="sgroup"><h4>Ứng dụng</h4>
       <div class="srow"><div class="lbl"><b>yt-dlp Studio ${esc(s.studio_version)}</b><span>Bộ tải yt-dlp ${esc(s.ytdlp_version)}${s.app_path ? ' · ' + esc(s.app_path) : ''}</span></div>
-        <div class="ctl"><button class="btn btn-ghost btn-sm" id="setCheckUpd">Kiểm tra cập nhật</button></div></div>
+        <div class="ctl"><button class="btn btn-primary btn-sm" id="setCheckUpd">↻ Kiểm tra & Cập nhật ngay</button></div></div>
       <div class="srow"><div class="lbl"><b>Chia sẻ app</b><span>${esc(APP_PAGE)} · trang tải app cho máy Windows khác, luôn mở được</span></div>
         <div class="ctl"><button class="btn btn-ghost btn-sm" id="setCopyLink">Sao chép link</button>
           <a class="btn btn-ghost btn-sm" href="${esc(APP_PAGE)}" target="_blank" rel="noopener">Mở trang</a></div></div>
@@ -1303,6 +1337,14 @@ async function loadSettings() {
         <div class="ctl">${local ? `<input class="input" id="setFolder" value="${esc(s.download_folder)}" spellcheck="false" title="Gõ đường dẫn rồi bấm Lưu, hoặc bấm Chọn…">
           <button class="btn btn-ghost btn-sm" id="setFolderPick">${ICON.folder} Chọn…</button><button class="btn btn-ghost btn-sm" id="setFolderSave">Lưu</button>`
           : `<span class="state">${esc(s.download_folder)}</span>`}</div></div>
+      <div class="srow local-only"><div class="lbl"><b>Cookie trình duyệt mặc định</b><span>Dùng cho video riêng tư / giới hạn tuổi (Vimeo riêng tư, YouTube, Facebook…)</span></div>
+        <div class="ctl"><select class="input" id="setCookiesDefault" style="width:220px">
+          <option value="" ${!curCookie ? 'selected' : ''}>Không dùng cookie</option>
+          <option value="chrome" ${curCookie === 'chrome' ? 'selected' : ''}>Cookie từ Chrome</option>
+          <option value="edge" ${curCookie === 'edge' ? 'selected' : ''}>Cookie từ Edge</option>
+          <option value="firefox" ${curCookie === 'firefox' ? 'selected' : ''}>Cookie từ Firefox</option>
+          <option value="brave" ${curCookie === 'brave' ? 'selected' : ''}>Cookie từ Brave</option>
+        </select></div></div>
       <div class="srow"><div class="lbl"><b>Số video tải cùng lúc</b><span>Từ 1 đến ${s.max_concurrent_limit || 50}. Video còn lại sẽ chờ lượt. Tải YouTube nhiều cùng lúc (trên khoảng 5) dễ bị chặn tạm thời.</span></div>
         <div class="ctl">${local ? `<div class="stepper"><button id="setConcDown">−</button><input id="setConc" type="number" min="1" max="${s.max_concurrent_limit || 50}" value="${s.max_concurrent}"><button id="setConcUp">+</button></div>` : `<span class="state">${s.max_concurrent}</span>`}</div></div>
       <div class="srow"><div class="lbl"><b>Dọn file tải dở</b><span>${s.leftovers ? `${s.leftovers} file tải dở (.part) đang chiếm chỗ` : 'Không có file tải dở'} · xoá cả ảnh thu nhỏ đã lưu</span></div>
@@ -1318,7 +1360,9 @@ async function loadSettings() {
 
   const save = async body => { await api('/api/settings', body); toast('Đã lưu'); state.config.default_folder = body.download_folder ?? state.config.default_folder; renderSaveBars(); loadSettings(); };
   const on = (id, fn) => { const el = $('#' + id); if (el) el.onclick = async () => { try { await fn(el); } catch (err) { toast(err.message); } }; };
-  on('setCheckUpd', () => $('#pillStudio').click());
+  on('setCheckUpd', () => triggerManualUpdate());
+  const ckSel = $('#setCookiesDefault');
+  if (ckSel) ckSel.onchange = () => { localStorage.cookies = ckSel.value; toast(ckSel.value ? 'Đã bật cookie từ ' + ckSel.value.toUpperCase() : 'Đã tắt dùng cookie mặc định'); };
   on('setCopyLink', async () => {
     try { await navigator.clipboard.writeText(APP_PAGE); toast('Đã sao chép: ' + APP_PAGE); }
     catch { await dialog({ title: 'Link tải app', input: APP_PAGE, ok: 'Đóng' }); }
@@ -1354,52 +1398,115 @@ async function loadSettings() {
 }
 
 /* --- Cập nhật --- */
-let lastUpd = '';
+let lastUpd = '', manualUpdatePending = false, restartingNow = false;
+
+async function restartToNewVersion(force = false) {
+  if (restartingNow) return;
+  restartingNow = true;
+  const btn = $('#btnUpdate'), hdrBtn = $('#btnCheckUpdate'), hdrLbl = $('#lblUpdateBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Đang khởi động lại…'; }
+  if (hdrBtn) hdrBtn.classList.add('is-busy');
+  if (hdrLbl) hdrLbl.textContent = 'Đang khởi động lại…';
+  try {
+    await api('/api/update/restart', { force });
+    const oldVer = state.config.studio_version;
+    for (let i = 0; i < 70; i++) {
+      await new Promise(r => setTimeout(r, 500));
+      try {
+        const c = await api('/api/config');
+        if (c.studio_version && c.studio_version !== oldVer) { location.reload(); return; }
+      } catch {}
+    }
+    location.reload();
+  } catch (err) {
+    restartingNow = false;
+    if (btn) { btn.disabled = false; btn.textContent = 'Cập nhật ngay'; }
+    if (hdrBtn) hdrBtn.classList.remove('is-busy');
+    if (/tải dở/.test(err.message) && confirm(err.message + '.\nVẫn cập nhật ngay (video đang tải sẽ bị dừng)?')) {
+      await restartToNewVersion(true);
+    } else {
+      manualUpdatePending = false;
+      toast(err.message);
+      lastUpd = ''; pollUpdate();
+    }
+  }
+}
+
 async function pollUpdate() {
   let u; try { u = await api('/api/update'); } catch { return; }
+  if (state.config.studio_version && u.current && u.current !== state.config.studio_version) {
+    state.config.studio_version = u.current;
+    toast('Đã tự cập nhật lên Studio ' + u.current + ' — đang tải lại giao diện…');
+    setTimeout(() => location.reload(), 500);
+    return;
+  }
   $('#pillStudio').textContent = 'Studio ' + u.current;
-  const box = $('#update'), btn = $('#btnUpdate');
+  const box = $('#update'), btn = $('#btnUpdate'), hdrBtn = $('#btnCheckUpdate'), hdrLbl = $('#lblUpdateBtn');
+  if (hdrBtn && !restartingNow) {
+    hdrBtn.classList.toggle('is-busy', u.status === 'checking' || u.status === 'downloading' || u.status === 'available');
+    hdrBtn.classList.toggle('is-ready', u.status === 'ready');
+    if (u.status === 'ready') hdrLbl.textContent = `⬆ Lên bản ${u.latest} ngay`;
+    else if (u.status === 'downloading' || u.status === 'available') hdrLbl.textContent = `Đang tải ${u.latest}${u.progress ? ' · ' + Math.round(u.progress) + '%' : '…'}`;
+    else if (u.status === 'checking') hdrLbl.textContent = 'Đang kiểm tra…';
+    else if (!hdrBtn._flash) hdrLbl.textContent = 'Cập nhật phiên bản';
+  }
+  if (u.status === 'ready' && manualUpdatePending && !restartingNow) {
+    manualUpdatePending = false;
+    restartToNewVersion(false);
+    return;
+  }
   const key = u.status + u.latest + Math.round(u.progress || 0);
   if (key === lastUpd) return; lastUpd = key;
   if (u.status === 'ready') {
     box.hidden = false; btn.hidden = false;
-    $('#updTitle').textContent = `Đã có phiên bản ${u.latest}, sẵn sàng cập nhật`;
-    $('#updNotes').textContent = 'App sẽ tự khởi động lại sang bản mới ngay khi các lượt tải đang chạy xong (chờ tối đa 30 phút). ' + (u.notes || '');
+    $('#updTitle').textContent = `Đã tải xong phiên bản ${u.latest} — sẵn sàng cập nhật`;
+    $('#updNotes').textContent = 'Bấm "Cập nhật ngay" hoặc chờ tự khởi động lại khi hết lượt tải (tối đa 30 phút). ' + (u.notes || '');
   } else if (u.status === 'downloading' || u.status === 'available') {
     box.hidden = false; btn.hidden = true;
     $('#updTitle').textContent = `Đang tải phiên bản ${u.latest}… ${u.progress ? Math.round(u.progress) + '%' : ''}`;
     $('#updNotes').textContent = u.notes || '';
   } else box.hidden = true;
 }
-$('#btnUpdate').onclick = async () => {
-  const btn = $('#btnUpdate');
-  const go = async force => {
-    btn.disabled = true; btn.textContent = 'Đang khởi động lại…';
-    await api('/api/update/restart', { force });
-    const old = $('#pillStudio').textContent;
-    for (let i = 0; i < 60; i++) {
-      await new Promise(r => setTimeout(r, 500));
-      try { const c = await api('/api/config'); if ('Studio ' + c.studio_version !== old) { location.reload(); return; } } catch {}
-    }
-    location.reload();
-  };
-  try { await go(false); }
-  catch (err) {
-    btn.disabled = false; btn.textContent = 'Cập nhật ngay';
-    if (/tải dở/.test(err.message) && confirm(err.message + '.\nVẫn cập nhật ngay (video đang tải sẽ bị dừng)?')) await go(true);
-    else toast(err.message);
+
+async function triggerManualUpdate() {
+  const hdrBtn = $('#btnCheckUpdate'), hdrLbl = $('#lblUpdateBtn');
+  let cur = await api('/api/update').catch(() => null);
+  if (cur?.status === 'ready') {
+    await restartToNewVersion(false);
+    return;
   }
-};
-$('#pillStudio').onclick = async () => {
-  toast('Đang kiểm tra bản mới…');
-  await api('/api/update/check', {}).catch(() => {});
-  setTimeout(async () => {
+  manualUpdatePending = true;
+  if (hdrBtn) { hdrBtn.classList.add('is-busy'); hdrLbl.textContent = 'Đang kiểm tra…'; }
+  toast('Đang kiểm tra phiên bản mới nhất…');
+  await api('/api/update/check', { apply: true }).catch(() => {});
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 750));
     const u = await api('/api/update').catch(() => null);
-    if (u?.status === 'latest') toast(`Bạn đang dùng bản mới nhất (${u.current})`);
-    else if (u?.status === 'error') toast('Không kiểm tra được: ' + u.error);
-    pollUpdate();
-  }, 2500);
-};
+    await pollUpdate();
+    if (!u) continue;
+    if (u.status === 'latest') {
+      manualUpdatePending = false;
+      if (hdrBtn) {
+        hdrBtn.classList.remove('is-busy'); hdrBtn._flash = true;
+        hdrLbl.textContent = '✓ Đang ở bản mới nhất';
+        setTimeout(() => { hdrBtn._flash = false; pollUpdate(); }, 3000);
+      }
+      toast(`✓ Bạn đang dùng bản mới nhất (Studio ${u.current})`);
+      return;
+    }
+    if (u.status === 'error') {
+      manualUpdatePending = false;
+      if (hdrBtn) { hdrBtn.classList.remove('is-busy'); hdrLbl.textContent = 'Cập nhật phiên bản'; }
+      toast('Không kiểm tra được: ' + u.error);
+      return;
+    }
+    if (u.status === 'ready') return;
+  }
+}
+
+$('#btnUpdate').onclick = () => restartToNewVersion(false);
+$('#pillStudio').onclick = triggerManualUpdate;
+if ($('#btnCheckUpdate')) $('#btnCheckUpdate').onclick = triggerManualUpdate;
 
 (async () => {  try {
     state.config = await api('/api/config');
@@ -1430,7 +1537,7 @@ $('#pillStudio').onclick = async () => {
   refreshJobs();
   setInterval(refreshJobs, 700);
   new EventSource('/api/alive');
-  pollUpdate(); setInterval(pollUpdate, 5000);
+  pollUpdate(); setInterval(pollUpdate, 4000);
   if (views[location.hash.slice(1)]) showView(location.hash.slice(1));
   if (innerWidth < 640) urlEl.placeholder = 'Dán link video, playlist…';
   urlEl.focus();

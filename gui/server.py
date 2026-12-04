@@ -5,6 +5,7 @@ Chạy: python gui/server.py  (mở http://127.0.0.1:8765 trong trình duyệt)
 import contextlib
 import hashlib
 import hmac
+import html
 import json
 import mimetypes
 import os
@@ -45,8 +46,9 @@ from yt_dlp.utils import DownloadCancelled  # noqa: E402
 from yt_dlp.version import __version__ as YTDLP_VERSION  # noqa: E402
 
 import manager  # noqa: E402
-from studio_version import STUDIO_VERSION, UPDATE_URL  # noqa: E402
+from studio_version import FALLBACK_UPDATE_URL, STUDIO_VERSION, UPDATE_URL  # noqa: E402
 
+BOOT_TIME = time.monotonic()
 # Máy nào có ổ D thì lưu ở D, không thì vào thư mục Downloads của người dùng
 DEFAULT_FOLDER = r'D:\Downloads\yt-dlp' if os.path.isdir('D:\\') else str(Path.home() / 'Downloads' / 'yt-dlp')
 PORT = int(os.environ.get('YTDLP_STUDIO_PORT') or 8765)  # đổi cổng chỉ để chạy thử
@@ -57,6 +59,77 @@ TOOLS_SHA256 = '400d1c1b538b8f0d9d3ff096bcd0022b59e53b10e22d98cecaee6db4f79cf8a7
 TOOLS_SIZE = 120366298
 if (TOOLS_DIR / 'ffmpeg.exe').is_file():
     os.environ['PATH'] = str(TOOLS_DIR) + os.pathsep + os.environ.get('PATH', '')
+
+
+def patch_vimeo_extractor():
+    """Vimeo chặn API web khi chưa đăng nhập; tự chuyển sang trình phát nhúng player.vimeo.com."""
+    with contextlib.suppress(Exception):
+        from yt_dlp.extractor.vimeo import VimeoIE
+        from yt_dlp.utils import ExtractorError, merge_dicts, parse_iso8601
+
+        orig_extract_api = VimeoIE._extract_from_api
+
+        def _extract_from_api_fallback(self, video_id, unlisted_hash=None):
+            try:
+                return orig_extract_api(self, video_id, unlisted_hash)
+            except ExtractorError as err:
+                if 'only works when logged-in' not in str(err):
+                    raise
+                ref = f'https://vimeo.com/{video_id}/{unlisted_hash}' if unlisted_hash else f'https://vimeo.com/{video_id}'
+                oembed = self._download_json(
+                    'https://vimeo.com/api/oembed.json', video_id,
+                    note='Downloading Vimeo oEmbed metadata', fatal=False,
+                    query={'url': ref}, impersonate=True) or {}
+                iframe_html = html.unescape(oembed.get('html') or '')
+                m = re.search(r'https://player\.vimeo\.com/video/\d+(?:\?[^"\'\s<>]+)?', iframe_html)
+                if m:
+                    player_url = m.group(0)
+                elif unlisted_hash:
+                    player_url = f'https://player.vimeo.com/video/{video_id}?h={unlisted_hash}'
+                else:
+                    player_url = f'https://player.vimeo.com/video/{video_id}'
+                headers = merge_dicts(self.get_param('http_headers') or {}, {'Referer': 'https://vimeo.com/'})
+                res = self._download_webpage_handle(
+                    player_url, video_id, 'Downloading Vimeo player webpage',
+                    headers=headers, impersonate=True, fatal=False)
+                if not res:
+                    raise
+                webpage, urlh = res
+                config = self._search_json(r'\b(?:playerC|c)onfig\s*=', webpage, 'info section', video_id, default=None)
+                if not config:
+                    config = self._search_json(
+                        r'<script[^>]+id=["\']player-config["\'][^>]*>', webpage,
+                        'player config', video_id, default=None)
+                if not config:
+                    m_h = re.search(r'https://player\.vimeo\.com/video/\d+\?h=[\da-f]+', webpage)
+                    if m_h and m_h.group(0) != player_url:
+                        res2 = self._download_webpage_handle(
+                            m_h.group(0), video_id, 'Downloading Vimeo player webpage (hash)',
+                            headers=headers, impersonate=True, fatal=False)
+                        if res2:
+                            webpage, urlh = res2
+                            config = self._search_json(
+                                r'\b(?:playerC|c)onfig\s*=', webpage, 'info section', video_id, default=None)
+                if not config:
+                    raise
+                if config.get('view') == 4:
+                    config = self._verify_player_video_password(urlh.url, video_id, headers)
+                info = self._parse_config(config, video_id)
+                if not info.get('description') and oembed.get('description'):
+                    info['description'] = oembed['description']
+                if not info.get('uploader') and oembed.get('author_name'):
+                    info['uploader'] = oembed['author_name']
+                if not info.get('uploader_url') and oembed.get('author_url'):
+                    info['uploader_url'] = oembed['author_url']
+                if not info.get('timestamp') and oembed.get('upload_date'):
+                    info['timestamp'] = parse_iso8601(oembed['upload_date'], ' ')
+                info['webpage_url'] = ref
+                return info
+
+        VimeoIE._extract_from_api = _extract_from_api_fallback
+
+
+patch_vimeo_extractor()
 
 
 def detect_tools():
@@ -123,6 +196,7 @@ def ensure_tools():
 
 QUALITIES = {'best', '2160', '1440', '1080', '720', '480', '360'}
 AUDIO_FORMATS = {'mp3', 'm4a', 'best'}
+COOKIE_BROWSERS = {'chrome', 'edge', 'firefox', 'brave', 'opera', 'vivaldi'}
 
 # ---------------------------------------------------------------- Cấu hình truy cập từ xa
 # studio-config.json nằm cạnh file exe. Có "tunnel" thì app chạy nền liên tục và tự bật cloudflared;
@@ -244,7 +318,7 @@ def summarize_info(info):
     }
 
 
-def extract(url):
+def extract(url, cookies_browser=None):
     opts = {
         'quiet': True,
         'no_warnings': True,
@@ -253,6 +327,8 @@ def extract(url):
         'js_runtimes': JS_RUNTIMES,
         'skip_download': True,
     }
+    if cookies_browser in COOKIE_BROWSERS:
+        opts['cookiesfrombrowser'] = (cookies_browser,)
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     return summarize_info(ydl.sanitize_info(info))
@@ -328,7 +404,7 @@ def build_opts(job, options):
             postprocessors.append({'key': 'EmbedThumbnail', 'already_have_thumbnail': False})
 
     browser = options.get('cookies_browser')
-    if browser in ('chrome', 'edge', 'firefox', 'brave', 'opera', 'vivaldi'):
+    if browser in COOKIE_BROWSERS:
         opts['cookiesfrombrowser'] = (browser,)
 
     opts['postprocessors'] = postprocessors
@@ -689,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/quit':
                 self.send_json({'ok': True})
                 stop_tunnel()
-                threading.Timer(0.5, lambda: os._exit(0)).start()
+                threading.Timer(0.4, lambda: os._exit(0)).start()
                 return None
         except FileNotFoundError:
             return self.send_json({'error': 'Không tìm thấy file (có thể đã bị xoá hoặc đổi tên)'}, 404)
@@ -842,8 +918,8 @@ class Handler(BaseHTTPRequestHandler):
             if not url:
                 return self.send_json({'error': 'Chưa nhập link'}, 400)
             try:
-                self.send_json(extract(url))
-            except Exception as e:  # noqa: BLE001
+                self.send_json(extract(url, data.get('cookies_browser')))
+            except Exception as e:
                 msg = str(e).replace('\x1b[0;31m', '').replace('\x1b[0m', '').removeprefix('ERROR: ')
                 self.send_json({'error': msg[:600]}, 422)
 
@@ -871,15 +947,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(public_job(start_job(old['url'], old['options'], {'title': old['title'], 'thumbnail': old.get('thumbnail')})))
 
         elif path == '/api/update/check':
-            threading.Thread(target=check_update, daemon=True).start()
+            apply_now = bool(data.get('apply')) and not remote
+            threading.Thread(target=check_update, args=(apply_now,), daemon=True).start()
             self.send_json({'ok': True})
 
         elif path == '/api/update/restart':
             if update['status'] != 'ready':
                 return self.send_json({'error': 'Chưa có bản cập nhật sẵn sàng'}, 409)
-            with jobs_lock:
-                busy = any(j['status'] in ('queued', 'starting', 'downloading', 'processing') for j in jobs.values())
-            if busy and not data.get('force'):
+            if has_active_jobs() and not data.get('force'):
                 return self.send_json({'error': 'Đang có video tải dở, hãy chờ tải xong'}, 409)
             self.send_json({'ok': True})
             restart_into_new_version()
@@ -914,7 +989,7 @@ class Handler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------- Tự cập nhật
 # Bản mới được tải ngầm, kiểm tra SHA-256 rồi thay vào chỗ file exe đang chạy
 # (Windows cho đổi tên exe đang chạy). Lần mở sau, hoặc khi bấm "Cập nhật ngay", sẽ chạy bản mới.
-update = {'status': 'idle', 'latest': None, 'notes': '', 'error': None, 'progress': 0}
+update = {'status': 'idle', 'latest': None, 'notes': '', 'error': None, 'progress': 0, 'checked_at': None}
 update_lock = threading.Lock()
 
 
@@ -928,40 +1003,79 @@ def set_update(**fields):
 
 
 def fetch_manifest():
-    req = urllib.request.Request(
-        f'{UPDATE_URL}?t={int(time.time())}', headers={'User-Agent': f'yt-dlp-studio/{STUDIO_VERSION}'})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)
+    urls = [f'{UPDATE_URL}?t={int(time.time())}']
+    if UPDATE_URL != FALLBACK_UPDATE_URL:
+        urls.append(f'{FALLBACK_UPDATE_URL}?t={int(time.time())}')
+    for i, u in enumerate(urls):
+        try:
+            req = urllib.request.Request(u, headers={'User-Agent': f'yt-dlp-studio/{STUDIO_VERSION}'})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.load(r)
+        except Exception:
+            if i == len(urls) - 1:
+                raise
+    raise RuntimeError('Không tải được thông tin phiên bản')
 
 
 VERSIONED_NAME = re.compile(r'yt-dlp-studio-\d+(?:\.\d+)+\.exe', re.IGNORECASE)
 update_target = {'path': None}
 
 
-def check_update():
+def cleanup_old_binaries(folder):
+    with contextlib.suppress(OSError):
+        for f in Path(folder).glob('yt-dlp-studio*.old*.exe'):
+            with contextlib.suppress(OSError):
+                f.unlink()
+
+
+def check_update(apply_now=False):
     if not update_lock.acquire(blocking=False):
         return
     try:
         if update['status'] == 'ready':
+            if apply_now and not has_active_jobs():
+                threading.Timer(0.3, restart_into_new_version).start()
             return
         set_update(status='checking', error=None)
         manifest = fetch_manifest()
         latest = manifest['version']
         if parse_version(latest) <= parse_version(STUDIO_VERSION):
-            set_update(status='latest', latest=latest)
+            set_update(status='latest', latest=latest, checked_at=int(time.time()))
             return
         set_update(status='available', latest=latest, notes=manifest.get('notes', ''))
         if not getattr(sys, 'frozen', False):
-            return  # chạy từ mã nguồn: chỉ báo, không thay file
+            # Chạy từ mã nguồn git: tự kéo nhánh studio mới nhất nếu thư mục sạch
+            repo_dir = BASE_DIR.parent
+            if (repo_dir / '.git').exists():
+                flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+                r1 = subprocess.run(
+                    ['git', 'fetch', 'origin', 'studio'], cwd=repo_dir,
+                    capture_output=True, timeout=30, creationflags=flags)
+                if r1.returncode == 0:
+                    r2 = subprocess.run(
+                        ['git', 'merge', '--ff-only', 'FETCH_HEAD'], cwd=repo_dir,
+                        capture_output=True, timeout=30, creationflags=flags)
+                    if r2.returncode == 0:
+                        set_update(status='ready', progress=100, checked_at=int(time.time()))
+                        if apply_now and not has_active_jobs():
+                            threading.Timer(0.3, restart_into_new_version).start()
+                        return
+            return
 
         exe = Path(sys.executable)
-        new, old = exe.with_name('yt-dlp-studio.new.exe'), exe.with_name('yt-dlp-studio.old.exe')
+        cleanup_old_binaries(exe.parent)
+        new = exe.with_name(f'yt-dlp-studio.{os.getpid()}.new.exe')
+        old = exe.with_name('yt-dlp-studio.old.exe')
+        with contextlib.suppress(OSError):
+            old.unlink(missing_ok=True)
+        if old.exists():
+            old = exe.with_name(f'yt-dlp-studio.old.{os.getpid()}.{int(time.time())}.exe')
         # File tải về có tên kèm phiên bản (yt-dlp-studio-1.4.9.exe) thì đổi tên theo bản mới cho đúng
         target = exe.with_name(f'yt-dlp-studio-{latest}.exe') if VERSIONED_NAME.fullmatch(exe.name) else exe
         set_update(status='downloading', progress=0)
         req = urllib.request.Request(manifest['url'], headers={'User-Agent': f'yt-dlp-studio/{STUDIO_VERSION}'})
         digest = hashlib.sha256()
-        with urllib.request.urlopen(req, timeout=60) as r, open(new, 'wb') as out:
+        with urllib.request.urlopen(req, timeout=90) as r, open(new, 'wb') as out:
             total = int(r.headers.get('Content-Length') or manifest.get('size') or 0)
             done = 0
             while chunk := r.read(1 << 16):
@@ -973,12 +1087,13 @@ def check_update():
         if digest.hexdigest().lower() != manifest['sha256'].lower():
             new.unlink(missing_ok=True)
             raise ValueError('File cập nhật bị lỗi (sai mã kiểm tra), sẽ thử lại sau')
-        old.unlink(missing_ok=True)
         os.replace(exe, old)
         os.replace(new, target)
         update_target['path'] = str(target)
-        set_update(status='ready', progress=100)
-    except Exception as e:  # noqa: BLE001
+        set_update(status='ready', progress=100, checked_at=int(time.time()))
+        if apply_now and not has_active_jobs():
+            threading.Timer(0.3, restart_into_new_version).start()
+    except Exception as e:
         set_update(status='error', error=str(e)[:300])
     finally:
         update_lock.release()
@@ -986,25 +1101,19 @@ def check_update():
 
 def update_loop():
     if getattr(sys, 'frozen', False):
-        old = Path(sys.executable).with_name('yt-dlp-studio.old.exe')
+        exe_dir = Path(sys.executable).parent
         # Bật khởi động cùng Windows mà file đã đổi tên theo phiên bản: trỏ lại đúng file mới
-        try:
+        with contextlib.suppress(OSError):
             if manager.autostart_supported() and manager.autostart_points_elsewhere():
                 manager.set_autostart(True)
-        except OSError:
-            pass
-        for delay in (2, 5, 15, 40):  # bản cũ có thể chưa thoát hẳn ngay
+        for delay in (2, 5, 15):  # bản cũ có thể chưa thoát hẳn ngay
             time.sleep(delay)
-            try:
-                old.unlink(missing_ok=True)
-                break
-            except OSError:
-                pass
+            cleanup_old_binaries(exe_dir)
     else:
-        time.sleep(3)
+        time.sleep(2)
     while True:
         check_update()
-        if update['status'] == 'ready' and getattr(sys, 'frozen', False):
+        if update['status'] == 'ready':
             # Bắt buộc lên bản mới: chờ các lượt tải đang chạy xong (tối đa 30 phút) rồi tự khởi động lại
             deadline = time.monotonic() + 30 * 60
             while has_active_jobs() and time.monotonic() < deadline:
@@ -1022,11 +1131,16 @@ def has_active_jobs():
 
 def restart_into_new_version():
     keep = [a for a in sys.argv[1:] if a in ('--background', '--no-browser')]
-    # PYINSTALLER_RESET_ENVIRONMENT: bản mới tự giải nén riêng, không dùng thư mục tạm của bản này
-    exe = update_target['path'] or sys.executable
-    subprocess.Popen([exe, '--after-update', *keep], close_fds=True,
+    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt' else 0
+    if getattr(sys, 'frozen', False):
+        # PYINSTALLER_RESET_ENVIRONMENT: bản mới tự giải nén riêng, không dùng thư mục tạm của bản này
+        exe = update_target['path'] or sys.executable
+        cmd = [exe, '--after-update', *keep]
+    else:
+        cmd = [sys.executable, str(Path(__file__).resolve()), '--after-update', *keep]
+    subprocess.Popen(cmd, close_fds=True,
                      env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1', YTDLP_STUDIO_CLEAN='1'),
-                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+                     creationflags=flags)
     stop_tunnel()
     threading.Timer(0.5, lambda: os._exit(0)).start()
 
@@ -1062,13 +1176,34 @@ def stop_tunnel():
         tunnel['proc'].terminate()
 
 
-def studio_running(port):
-    """Cổng đang bị chiếm bởi chính yt-dlp Studio (bản đã mở trước đó)?"""
+def studio_info(port):
+    """Trả về (True, studio_version) nếu cổng đang chạy yt-dlp Studio, ngược lại (False, None)."""
     try:
-        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/config', timeout=1) as r:
-            return r.headers.get('Server', '').startswith('yt-dlp-studio')
-    except Exception:  # noqa: BLE001
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/config', timeout=1.5) as r:
+            if not r.headers.get('Server', '').startswith('yt-dlp-studio'):
+                return False, None
+            data = json.load(r)
+            return True, str(data.get('studio_version') or '')
+    except Exception:
+        return False, None
+
+
+def shutdown_older_instance(port):
+    """Tắt tiến trình nền cũ hơn đang giữ cổng để bản mới vừa cập nhật lên thay thế."""
+    try:
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/api/quit', data=b'{}', method='POST',
+            headers={'Content-Type': 'application/json', 'X-Studio': '1'})
+        with urllib.request.urlopen(req, timeout=2):
+            pass
+    except Exception:
         return False
+    for _ in range(30):
+        time.sleep(0.2)
+        with socket.socket() as s:
+            if s.connect_ex(('127.0.0.1', port)) != 0:
+                return True
+    return False
 
 
 def find_port(start=PORT):
@@ -1076,7 +1211,11 @@ def find_port(start=PORT):
         with socket.socket() as s:
             if s.connect_ex(('127.0.0.1', port)) != 0:
                 return port, False
-        if studio_running(port):
+        ok, running_ver = studio_info(port)
+        if ok:
+            if running_ver and parse_version(running_ver) < parse_version(STUDIO_VERSION):
+                if shutdown_older_instance(port):
+                    return port, False
             return port, True
     raise RuntimeError('Không còn cổng trống')
 
@@ -1130,17 +1269,16 @@ def dark_titlebar(title):
     """Thanh tiêu đề tối cho cửa sổ có đúng tiêu đề này (DWMWA_USE_IMMERSIVE_DARK_MODE). Lỗi thì bỏ qua."""
     if os.name != 'nt':
         return
-    try:
+    with contextlib.suppress(Exception):
         import ctypes
         from ctypes import wintypes
         hwnd = ctypes.windll.user32.FindWindowW(None, title)
         if hwnd:
             on = ctypes.c_int(1)
             for attr in (20, 19):  # 20: Windows 11 / 10 20H1+, 19: bản Windows 10 cũ hơn
-                if ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), attr, ctypes.byref(on), ctypes.sizeof(on)) == 0:
+                if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                        wintypes.HWND(hwnd), attr, ctypes.byref(on), ctypes.sizeof(on)) == 0:
                     break
-    except Exception:
-        pass
 
 
 def native_window(url):
@@ -1181,15 +1319,18 @@ def open_window(url):
         webbrowser.open(url)
 
 
-def watchdog():
+def watchdog(after_update=False):
     """Tự tắt khi cửa sổ đã đóng và không còn video nào đang tải."""
     idle_since = None
     while True:
         time.sleep(2)
         with jobs_lock:
+            seen = clients['seen']
             busy = clients['count'] > 0 or any(
                 j['status'] in ('queued', 'starting', 'downloading', 'processing') for j in jobs.values())
-        if busy or not clients['seen']:
+        if not seen and after_update and time.monotonic() - BOOT_TIME > 90:
+            seen = True
+        if busy or not seen:
             idle_since = None
         elif idle_since is None:
             idle_since = time.time()
@@ -1214,13 +1355,12 @@ def main():
 
     after_update = '--after-update' in sys.argv
     if after_update:
-        # Chờ bản cũ nhả cổng; cửa sổ đang mở sẽ tự kết nối lại và tải lại trang
+        # Chờ bản cũ nhả cổng trước khi mở máy chủ mới
         for _ in range(50):
             with socket.socket() as s:
                 if s.connect_ex(('127.0.0.1', PORT)) != 0:
                     break
             time.sleep(0.2)
-        clients['seen'] = True
 
     port, already = find_port()
     url = f'http://127.0.0.1:{port}'
@@ -1238,24 +1378,23 @@ def main():
         # Có tunnel: chạy liên tục để truy cập được từ xa, không tự tắt khi đóng cửa sổ
         start_tunnel(port)
     elif not no_window:
-        threading.Thread(target=watchdog, daemon=True).start()
+        threading.Thread(target=watchdog, args=(after_update,), daemon=True).start()
     if no_window:
         with contextlib.suppress(KeyboardInterrupt):
             server.serve_forever()
         return
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    # Cửa sổ riêng: đóng cửa sổ thì app vẫn chạy tiếp nếu còn video đang tải (watchdog tự tắt khi xong) hoặc có tunnel.
-    # Sau khi tự cập nhật, bản mới mở lại cửa sổ (cửa sổ của bản cũ đã đóng cùng tiến trình cũ).
+    # Cửa sổ riêng: đóng cửa sổ thì đánh dấu đã mở để watchdog tắt hẳn khi hết lượt tải (trừ khi có tunnel).
     if native_window(url):
+        with jobs_lock:
+            clients['seen'] = True
         while True:
             time.sleep(3600)
     if not after_update:
         open_window(url)
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         while True:
             time.sleep(3600)
-    except KeyboardInterrupt:
-        pass
 
 
 if __name__ == '__main__':
