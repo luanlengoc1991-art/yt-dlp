@@ -54,6 +54,13 @@ from yt_dlp.version import __version__ as YTDLP_VERSION  # noqa: E402
 import manager  # noqa: E402
 from studio_version import FALLBACK_UPDATE_URL, STUDIO_VERSION, UPDATE_URL  # noqa: E402
 
+with contextlib.suppress(Exception):
+    import certifi
+    _ca = certifi.where()
+    if _ca and os.path.isfile(_ca):
+        os.environ.setdefault('SSL_CERT_FILE', _ca)
+        os.environ.setdefault('REQUESTS_CA_BUNDLE', _ca)
+
 BOOT_TIME = time.monotonic()
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 if sys.platform == 'darwin':
@@ -73,8 +80,14 @@ TOOLS_URL = 'https://github.com/luanlengoc1991-art/yt-dlp/releases/download/stud
 TOOLS_SHA256 = '400d1c1b538b8f0d9d3ff096bcd0022b59e53b10e22d98cecaee6db4f79cf8a7'
 TOOLS_SIZE = 120366298
 MAC_TOOLS_BASE = 'https://github.com/luanlengoc1991-art/yt-dlp/releases/download/studio-tools-v1'
-if (TOOLS_DIR / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')).is_file():
-    os.environ['PATH'] = str(TOOLS_DIR) + os.pathsep + os.environ.get('PATH', '')
+_FF_NAME = 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
+for _td in (
+    TOOLS_DIR,
+    Path(getattr(sys, '_MEIPASS', BASE_DIR.parent)) / 'tools',
+    Path(sys.executable).resolve().parent.parent / 'Resources' / 'tools',
+):
+    if (_td / _FF_NAME).is_file() and str(_td) not in os.environ.get('PATH', '').split(os.pathsep):
+        os.environ['PATH'] = str(_td) + os.pathsep + os.environ.get('PATH', '')
 
 
 def patch_vimeo_extractor():
@@ -150,7 +163,7 @@ patch_vimeo_extractor()
 
 def detect_tools():
     global HAS_FFMPEG, JS_RUNTIMES
-    HAS_FFMPEG = shutil.which('ffmpeg') is not None
+    HAS_FFMPEG = shutil.which('ffmpeg') is not None and shutil.which('ffprobe') is not None
     JS_RUNTIMES = {name: {} for name in ('deno', 'node', 'bun') if shutil.which(name)} or {'deno': {}}
 
 
@@ -407,6 +420,8 @@ def summarize_info(info):
 
 
 def extract(url, cookies_browser=None):
+    if not tools_ready.is_set() and tools.get('status') in ('idle', 'downloading'):
+        tools_ready.wait(timeout=90)
     opts = {
         'quiet': True,
         'no_warnings': True,
@@ -1526,7 +1541,21 @@ def main():
     if '--smoke-test' in sys.argv:
         if not (BASE_DIR / 'index.html').is_file() or not (BASE_DIR / 'login.html').is_file():
             raise RuntimeError(f'Missing GUI HTML in {BASE_DIR}')
-        print(f'yt-dlp-studio {STUDIO_VERSION} ({YTDLP_VERSION}) on {sys.platform}/{platform.machine()}')
+        import Cryptodome  # noqa: F401
+        import brotli  # noqa: F401
+        import certifi as _cf
+        import curl_cffi  # noqa: F401
+        import mutagen  # noqa: F401
+        import websockets  # noqa: F401
+        import webview  # noqa: F401
+        import yt_dlp_ejs  # noqa: F401
+        if not os.path.isfile(_cf.where()):
+            raise RuntimeError('Missing certifi CA bundle')
+        if sys.platform == 'darwin':
+            for req_bin in ('ffmpeg', 'ffprobe', 'deno'):
+                if not shutil.which(req_bin):
+                    raise RuntimeError(f'Missing bundled macOS tool: {req_bin}')
+        print(f'yt-dlp-studio {STUDIO_VERSION} ({YTDLP_VERSION}) OK on {sys.platform}/{platform.machine()}')
         return
 
     if '--set-password' in sys.argv:
