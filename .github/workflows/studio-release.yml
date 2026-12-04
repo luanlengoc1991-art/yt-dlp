@@ -317,7 +317,7 @@ jobs:
     needs: [prepare, windows, macos]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write  # Create GitHub Release and upload build assets
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
