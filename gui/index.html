@@ -774,6 +774,7 @@
           <option value="edge">Cookie từ Edge</option>
           <option value="firefox">Cookie từ Firefox</option>
           <option value="brave">Cookie từ Brave</option>
+          <option value="safari">Cookie từ Safari (Mac)</option>
         </select>
       </div>
     </div>
@@ -1097,6 +1098,9 @@ $('#btnFolder').onclick = async () => {
 };
 
 const APP_PAGE = 'https://ytdlp.luangroup.asia/tai-app';
+const WIN_DL = 'https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio.exe';
+const MAC_DL = 'https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio-macos.dmg';
+const MAC_INTEL_DL = 'https://github.com/luanlengoc1991-art/yt-dlp/releases/latest/download/yt-dlp-studio-macos-intel.dmg';
 
 /* --- Thanh "Đang lưu vào" --- */
 function renderSaveBars() {
@@ -1319,13 +1323,15 @@ async function loadSettings() {
     <div class="sgroup"><h4>Ứng dụng</h4>
       <div class="srow"><div class="lbl"><b>yt-dlp Studio ${esc(s.studio_version)}</b><span>Bộ tải yt-dlp ${esc(s.ytdlp_version)}${s.app_path ? ' · ' + esc(s.app_path) : ''}</span></div>
         <div class="ctl"><button class="btn btn-primary btn-sm" id="setCheckUpd">↻ Kiểm tra & Cập nhật ngay</button></div></div>
-      <div class="srow"><div class="lbl"><b>Chia sẻ app</b><span>${esc(APP_PAGE)} · trang tải app cho máy Windows khác, luôn mở được</span></div>
-        <div class="ctl"><button class="btn btn-ghost btn-sm" id="setCopyLink">Sao chép link</button>
-          <a class="btn btn-ghost btn-sm" href="${esc(APP_PAGE)}" target="_blank" rel="noopener">Mở trang</a></div></div>
+      <div class="srow"><div class="lbl"><b>Tải & chia sẻ app (Windows & MacBook)</b><span>${esc(APP_PAGE)} · gửi cho máy Windows hoặc MacBook khác</span></div>
+        <div class="ctl"><a class="btn btn-ghost btn-sm" href="${esc(WIN_DL)}" target="_blank" rel="noopener">Tải Windows (.exe)</a>
+          <a class="btn btn-ghost btn-sm" href="${esc(MAC_DL)}" target="_blank" rel="noopener">Tải MacBook M1–M4 (.dmg)</a>
+          <a class="btn btn-ghost btn-sm" href="${esc(MAC_INTEL_DL)}" target="_blank" rel="noopener" title="Cho MacBook đời cũ chạy chip Intel">Mac Intel</a>
+          <button class="btn btn-ghost btn-sm" id="setCopyLink">Sao chép link</button></div></div>
       <div class="srow"><div class="lbl"><b>ffmpeg</b><span>Cần để ghép video chất lượng cao và chuyển sang MP3</span></div>
         <div class="ctl">${dot(s.ffmpeg, 'Đã có', s.tools && s.tools.status === 'downloading' ? `Đang tự tải ${s.tools.progress || 0}%` : 'Chưa có · app tự tải khi mở lại (cần mạng)')}</div></div>
-      <div class="srow"><div class="lbl"><b>Khởi động cùng Windows</b><span>App chạy nền ngay khi bật máy (cần cho truy cập từ xa)</span></div>
-        <div class="ctl">${s.autostart == null ? '<span class="state" style="color:var(--dim)">Chỉ có ở bản exe</span>' : local
+      <div class="srow"><div class="lbl"><b>Khởi động cùng ${s.platform === 'darwin' ? 'macOS' : 'Windows'}</b><span>App chạy nền ngay khi bật máy (cần cho truy cập từ xa)</span></div>
+        <div class="ctl">${s.autostart == null ? '<span class="state" style="color:var(--dim)">Chỉ có ở bản đóng gói</span>' : local
           ? `<label class="tg"><input type="checkbox" id="setAutostart" ${s.autostart ? 'checked' : ''}><i></i></label>` : dot(s.autostart, 'Đang bật', 'Đang tắt')}</div></div>
       <div class="srow local-only"><div class="lbl"><b>Thoát app</b><span>Tắt hẳn app${s.tunnel_configured ? ' và truy cập từ xa' : ''}</span></div>
         <div class="ctl"><button class="btn btn-sm btn-danger" id="setQuit">Thoát</button></div></div>
@@ -1344,6 +1350,7 @@ async function loadSettings() {
           <option value="edge" ${curCookie === 'edge' ? 'selected' : ''}>Cookie từ Edge</option>
           <option value="firefox" ${curCookie === 'firefox' ? 'selected' : ''}>Cookie từ Firefox</option>
           <option value="brave" ${curCookie === 'brave' ? 'selected' : ''}>Cookie từ Brave</option>
+          <option value="safari" ${curCookie === 'safari' ? 'selected' : ''}>Cookie từ Safari (Mac)</option>
         </select></div></div>
       <div class="srow"><div class="lbl"><b>Số video tải cùng lúc</b><span>Từ 1 đến ${s.max_concurrent_limit || 50}. Video còn lại sẽ chờ lượt. Tải YouTube nhiều cùng lúc (trên khoảng 5) dễ bị chặn tạm thời.</span></div>
         <div class="ctl">${local ? `<div class="stepper"><button id="setConcDown">−</button><input id="setConc" type="number" min="1" max="${s.max_concurrent_limit || 50}" value="${s.max_concurrent}"><button id="setConcUp">+</button></div>` : `<span class="state">${s.max_concurrent}</span>`}</div></div>
@@ -1515,7 +1522,9 @@ if ($('#btnCheckUpdate')) $('#btnCheckUpdate').onclick = triggerManualUpdate;
     if (state.config.remote) {
       document.body.classList.add('remote');
       $('#pillLogout').hidden = false;
-      $('#pillGetApp').hidden = false;
+      const ga = $('#pillGetApp'); ga.hidden = false;
+      if (/Mac/i.test(navigator.platform || navigator.userAgent || '')) { ga.href = MAC_DL; ga.lastChild.textContent = 'Tải app MacBook'; ga.title = 'Tải yt-dlp Studio cho MacBook (.dmg)'; }
+      else { ga.lastChild.textContent = 'Tải app Win / Mac'; }
       $('#pillLogout').onclick = async () => { await api('/api/logout', {}).catch(() => {}); location.reload(); };
     }
     const p = $('#pillFfmpeg');
