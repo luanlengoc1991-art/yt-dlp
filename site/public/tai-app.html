@@ -134,6 +134,15 @@
   .final .ctas { justify-content:center; }
   footer { margin-top:64px; padding-top:24px; border-top:1px solid var(--line); color:var(--dim); font-size:13px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; }
   footer a { color:var(--muted); }
+  .mmodal { position:fixed; inset:0; z-index:50; display:none; place-items:center; padding:18px; background:rgba(3,6,4,.78); backdrop-filter:blur(8px); }
+  .mmodal.open { display:grid; }
+  .mmbox { width:100%; max-width:520px; border-radius:22px; background:#0d1410; border:1px solid rgba(21,164,207,.45); padding:26px; box-shadow:0 32px 90px rgba(0,0,0,.75); }
+  .mmbox h3 { font-family:var(--display); font-size:22px; margin:0 0 6px; letter-spacing:-.02em; }
+  .mmbox .mmsub { color:var(--muted); font-size:13.5px; margin:0 0 16px; }
+  .mmsteps { margin:0 0 16px; padding:0; list-style:none; display:grid; gap:10px; font-size:14px; color:var(--muted); }
+  .mmsteps li { background:#080d0a; border:1px solid var(--line-2); border-radius:12px; padding:11px 14px; }
+  .mmsteps b { color:var(--text); }
+  .mmfoot { display:flex; justify-content:flex-end; margin-top:14px; }
 
   @media (max-width:980px) {
     nav { grid-template-columns:1fr auto; } .menu { display:none; }
@@ -333,6 +342,26 @@
     <span id="date"></span>
   </footer>
 </div>
+
+<div class="mmodal" id="macModal" role="dialog" aria-modal="true">
+  <div class="mmbox">
+    <h3>Đang tải cho MacBook…</h3>
+    <p class="mmsub">Làm đúng 3 bước ngắn này để mở lần đầu trên máy Mac (không cần chữ ký số):</p>
+    <ol class="mmsteps">
+      <li><b>Bước 1:</b> Mở file <b>.dmg</b> vừa tải → kéo <b>yt-dlp Studio</b> thả vào thư mục <b>Applications</b>.</li>
+      <li><b>Bước 2:</b> Mở <b>yt-dlp Studio</b> trong <b>Applications</b> → khi hiện bảng thông báo thì bấm <b>Xong</b>.</li>
+      <li><b>Bước 3:</b> Mở <b>Cài đặt hệ thống</b> → <b>Quyền riêng tư &amp; Bảo mật</b> → kéo xuống bấm <b>Vẫn mở (Open Anyway)</b>.</li>
+    </ol>
+    <div class="mq-lbl" style="font-size:12.5px;color:#b9ecfb;margin-bottom:6px">Hoặc nhanh hơn (1 bước trong Terminal, khỏi vào Cài đặt):</div>
+    <div class="cmd-bar">
+      <code>curl -fsSL https://ytdlp.luangroup.asia/mac | bash</code>
+      <button type="button" class="cmd-copy js-copy-mac" data-cmd="curl -fsSL https://ytdlp.luangroup.asia/mac | bash">Sao chép</button>
+    </div>
+    <div class="mmfoot">
+      <button type="button" class="btn btn-ghost" id="macModalClose" style="height:38px;padding:0 18px;font-size:14px">Đã hiểu</button>
+    </div>
+  </div>
+</div>
 <script>
 const ARM_URL = '/yt-dlp-studio-macos.dmg';
 const INTEL_URL = '/yt-dlp-studio-macos-intel.dmg';
@@ -427,6 +456,13 @@ document.querySelectorAll('.js-copy-mac').forEach(btn => {
     }
   });
 });
+
+const macModal = document.getElementById('macModal');
+document.querySelectorAll('.js-mac-main, .js-mac-arm, .js-mac-intel').forEach(a => {
+  a.addEventListener('click', () => { if (macModal) macModal.classList.add('open'); });
+});
+document.getElementById('macModalClose')?.addEventListener('click', () => macModal?.classList.remove('open'));
+macModal?.addEventListener('click', e => { if (e.target === macModal) macModal.classList.remove('open'); });
 
 fetch('/latest.json', { cache: 'no-store' }).then(r => r.json()).then(m => {
   currentVer = m.version || '';
