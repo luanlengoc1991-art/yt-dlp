@@ -81,12 +81,30 @@ TOOLS_SHA256 = '400d1c1b538b8f0d9d3ff096bcd0022b59e53b10e22d98cecaee6db4f79cf8a7
 TOOLS_SIZE = 120366298
 MAC_TOOLS_BASE = 'https://github.com/luanlengoc1991-art/yt-dlp/releases/download/studio-tools-v1'
 _FF_NAME = 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
+
+
+def _mac_bin_usable(bin_path, arg='-version'):
+    if not bin_path.is_file():
+        return False
+    if sys.platform != 'darwin':
+        return True
+    try:
+        return subprocess.run(
+            [str(bin_path), arg],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 for _td in (
-    TOOLS_DIR,
-    Path(getattr(sys, '_MEIPASS', BASE_DIR.parent)) / 'tools',
     Path(sys.executable).resolve().parent.parent / 'Resources' / 'tools',
+    Path(getattr(sys, '_MEIPASS', BASE_DIR.parent)) / 'tools',
+    TOOLS_DIR,
 ):
-    if (_td / _FF_NAME).is_file() and str(_td) not in os.environ.get('PATH', '').split(os.pathsep):
+    if _mac_bin_usable(_td / _FF_NAME) and str(_td) not in os.environ.get('PATH', '').split(os.pathsep):
         os.environ['PATH'] = str(_td) + os.pathsep + os.environ.get('PATH', '')
 
 
@@ -163,14 +181,26 @@ patch_vimeo_extractor()
 
 def detect_tools():
     global HAS_FFMPEG, JS_RUNTIMES
-    HAS_FFMPEG = shutil.which('ffmpeg') is not None and shutil.which('ffprobe') is not None
-    JS_RUNTIMES = {name: {} for name in ('deno', 'node', 'bun') if shutil.which(name)} or {'deno': {}}
+    ff = shutil.which('ffmpeg')
+    fp = shutil.which('ffprobe')
+    HAS_FFMPEG = bool(ff and fp and _mac_bin_usable(Path(ff)) and _mac_bin_usable(Path(fp)))
+    runtimes = {}
+    for name in ('deno', 'node', 'bun'):
+        rt = shutil.which(name)
+        if rt and _mac_bin_usable(Path(rt), '--version'):
+            runtimes[name] = {}
+    JS_RUNTIMES = runtimes or {'deno': {}}
 
 
 HAS_FFMPEG = False
 JS_RUNTIMES = {'deno': {}}
 detect_tools()
-tools = {'status': 'ready' if HAS_FFMPEG and shutil.which('deno') else 'idle', 'progress': 0, 'error': None}
+_deno_bin = shutil.which('deno')
+tools = {
+    'status': 'ready' if HAS_FFMPEG and _deno_bin and _mac_bin_usable(Path(_deno_bin), '--version') else 'idle',
+    'progress': 0,
+    'error': None,
+}
 tools_ready = threading.Event()
 if tools['status'] == 'ready':
     tools_ready.set()

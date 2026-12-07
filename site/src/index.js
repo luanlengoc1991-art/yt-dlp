@@ -1,20 +1,23 @@
 // Worker phan phoi & dong bo tuc thi yt-dlp Studio (https://ytdlp.luangroup.asia):
 //  - Bo dem SWR 15 giay (isolate + caches.default) cho /latest.json: phan hoi < 40ms, luon lam moi nen tuc thi khi GitHub ra ban moi.
-//  - Moi duong dan tai app (/yt-dlp-studio.exe, /tai-app/win, /yt-dlp-studio-macos.dmg, /mac) lay TRUC TIEP tu the phien ban
-//    bat bien studio-v<version> (0 giay lech phien ban, khong bao gio tra nham file cu duoi ten moi).
+//  - MacBook (.dmg / .zip > 100 MB): chuyen huong 302 tuc thi (< 15ms) thang sang CDN GitHub Release theo tag bat bien studio-v<version>
+//    de ho tro day du HTTP 206 Range + ETag (tu resume khi Wi-Fi chap chon, khong bao gio ket 0/118 MB tren Chrome macOS).
+//  - Windows (.exe ~24 MB): ho tro HEAD + Range/206 + ETag va giu ten file kem phien ban yt-dlp-studio-<version>.exe.
 const REPO_RELEASES = 'https://github.com/luanlengoc1991-art/yt-dlp/releases';
 const LATEST_DOWNLOAD = `${REPO_RELEASES}/latest/download`;
 const MANIFEST_CACHE_URL = 'https://ytdlp.luangroup.asia/__edge_cache/latest-manifest-v2';
+const WEB_STATUS_PROBE_URL = 'https://ytdlp.luangroup.asia/api/config';
 const FRESH_TTL_MS = 15_000;
 
 let memManifest = { at: 0, text: '', data: null };
+let memWebStatus = { at: 0, online: false };
 
 const MAC_INSTALL_SH = `#!/bin/bash
 set -euo pipefail
 
 echo ""
 echo "======================================================"
-echo "  Cai dat & Dong bo ban moi nhat yt-dlp Studio (MacBook)"
+echo "  Cai dat & Mo khoa tu dong yt-dlp Studio (MacBook)"
 echo "======================================================"
 
 APP_DEST="/Applications/yt-dlp Studio.app"
@@ -23,27 +26,39 @@ if [ ! -w "/Applications" ]; then
   mkdir -p "$HOME/Applications"
 fi
 
-LATEST_VER="$(curl -fsSL "https://ytdlp.luangroup.asia/latest.json?t=$(date +%s)" 2>/dev/null | grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
+ver_of() {
+  if [ -f "$1/Contents/Info.plist" ]; then
+    /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/Info.plist" 2>/dev/null || true
+  fi
+}
 
-DMG_APP=""
+LATEST_VER="$(curl -fsSL --max-time 10 "https://ytdlp.luangroup.asia/latest.json?t=$(date +%s)" 2>/dev/null | grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
+
+LOCAL_SRC=""
 for v in "/Volumes/yt-dlp Studio"*; do
   if [ -d "$v/yt-dlp Studio.app" ]; then
-    DMG_APP="$v/yt-dlp Studio.app"
+    LOCAL_SRC="$v/yt-dlp Studio.app"
     break
   fi
 done
-
-INSTALLED_VER=""
-if [ -f "$APP_DEST/Contents/Info.plist" ]; then
-  INSTALLED_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_DEST/Contents/Info.plist" 2>/dev/null || true)"
+if [ -z "$LOCAL_SRC" ] && [ -d "$HOME/Downloads/yt-dlp Studio.app" ]; then
+  LOCAL_SRC="$HOME/Downloads/yt-dlp Studio.app"
 fi
 
-if [ -n "$DMG_APP" ] && [ -z "$LATEST_VER" ]; then
-  echo "-> Phat hien file .dmg dang mo, dang chep vao Applications..."
+INSTALLED_VER="$(ver_of "$APP_DEST")"
+LOCAL_VER=""
+if [ -n "$LOCAL_SRC" ]; then
+  LOCAL_VER="$(ver_of "$LOCAL_SRC")"
+fi
+
+pkill -f "yt-dlp Studio.app/Contents/MacOS" 2>/dev/null || true
+
+if [ -d "$APP_DEST" ] && { [ -z "$LATEST_VER" ] || [ "$INSTALLED_VER" = "$LATEST_VER" ]; }; then
+  echo "-> Da co phien ban moi nhat (\${INSTALLED_VER:-hien tai}) trong Applications, dang mo khoa Gatekeeper..."
+elif [ -n "$LOCAL_SRC" ] && { [ -z "$LATEST_VER" ] || [ "$LOCAL_VER" = "$LATEST_VER" ]; }; then
+  echo "-> Phat hien ban yt-dlp Studio \${LOCAL_VER:+(v$LOCAL_VER)} da tai san tren may, dang cai vao Applications..."
   rm -rf "$APP_DEST"
-  ditto "$DMG_APP" "$APP_DEST"
-elif [ -d "$APP_DEST" ] && [ -n "$LATEST_VER" ] && [ "$INSTALLED_VER" = "$LATEST_VER" ]; then
-  echo "-> Da o phien ban moi nhat ($INSTALLED_VER), dang mo khoa Gatekeeper..."
+  ditto "$LOCAL_SRC" "$APP_DEST"
 else
   ARCH="$(uname -m)"
   BASE_DL="${LATEST_DOWNLOAD}"
@@ -52,14 +67,14 @@ else
   fi
   if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then
     ZIP_URL="\${BASE_DL}/yt-dlp-studio-macos.zip"
-    echo "-> Nhan dien Mac chip Apple Silicon ($ARCH) - dang tai ban moi nhat M1-M6 \${LATEST_VER:+(v$LATEST_VER)}..."
+    echo "-> Nhan dien Mac chip Apple Silicon ($ARCH) - dang tai ban M1-M6 \${LATEST_VER:+(v$LATEST_VER)}..."
   else
     ZIP_URL="\${BASE_DL}/yt-dlp-studio-macos-intel.zip"
-    echo "-> Nhan dien Mac chip Intel ($ARCH) - dang tai ban moi nhat Intel \${LATEST_VER:+(v$LATEST_VER)}..."
+    echo "-> Nhan dien Mac chip Intel ($ARCH) - dang tai ban Intel \${LATEST_VER:+(v$LATEST_VER)}..."
   fi
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
-  curl -fL --progress-bar "$ZIP_URL" -o "$TMP_DIR/studio.zip"
+  curl -fL --retry 3 --retry-delay 2 --progress-bar "$ZIP_URL" -o "$TMP_DIR/studio.zip"
   ditto -x -k "$TMP_DIR/studio.zip" "$TMP_DIR/out"
   rm -rf "$APP_DEST"
   mv "$TMP_DIR/out/yt-dlp Studio.app" "$APP_DEST"
@@ -78,7 +93,7 @@ done
 echo "-> Hoan tat! Dang mo yt-dlp Studio \${LATEST_VER:+(v$LATEST_VER)}..."
 open "$APP_DEST"
 echo "======================================================"
-echo "  Xong! App se luon tu dong dong bo phien ban moi nhat."
+echo "  Xong! Tu nay chi can mo yt-dlp Studio trong Applications."
 echo "======================================================"
 `;
 
@@ -134,28 +149,87 @@ async function getManifest(ctx, forceFresh = false) {
   return (await fetchUpstreamManifest()) || (memManifest.data ? memManifest : null);
 }
 
-async function streamReleaseAsset(ctx, assetName, downloadPrefix, ext, contentType) {
+async function probeWebTunnel() {
+  let online = false;
+  try {
+    const r = await fetch(WEB_STATUS_PROBE_URL, {
+      method: 'GET',
+      headers: { 'User-Agent': 'ytdlp-studio-edge-probe/1.0' },
+      signal: AbortSignal.timeout(2500),
+    });
+    online = r.status >= 200 && r.status < 500;
+  } catch {
+    online = false;
+  }
+  memWebStatus = { at: Date.now(), online };
+  return memWebStatus;
+}
+
+async function getWebStatus(ctx) {
+  const now = Date.now();
+  if (memWebStatus.at && (now - memWebStatus.at) < FRESH_TTL_MS) {
+    return memWebStatus;
+  }
+  if (memWebStatus.at) {
+    ctx?.waitUntil?.(probeWebTunnel().catch(() => {}));
+    return memWebStatus;
+  }
+  return probeWebTunnel();
+}
+
+async function redirectReleaseAsset(ctx, assetName) {
   const m = await getManifest(ctx, false);
   const version = m?.data?.version ? String(m.data.version).replace(/[^0-9.]/g, '') : '';
-  // Dung URL tag bat bien studio-v<version> de tranh 100% loi cache GitHub /latest/download tra nham file cu!
+  const targetUrl = version
+    ? `${REPO_RELEASES}/download/studio-v${version}/${assetName}`
+    : `${LATEST_DOWNLOAD}/${assetName}`;
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: targetUrl,
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      'X-Studio-Version': version || 'latest',
+    },
+  });
+}
+
+async function streamReleaseAsset(request, ctx, assetName, downloadPrefix, ext, contentType) {
+  const url = new URL(request.url);
+  if (url.searchParams.get('direct') === '1') {
+    return redirectReleaseAsset(ctx, assetName);
+  }
+  const m = await getManifest(ctx, false);
+  const version = m?.data?.version ? String(m.data.version).replace(/[^0-9.]/g, '') : '';
   const targetUrl = version
     ? `${REPO_RELEASES}/download/studio-v${version}/${assetName}`
     : `${LATEST_DOWNLOAD}/${assetName}`;
 
+  const upstreamHeaders = {};
+  const range = request.headers.get('Range');
+  const ifRange = request.headers.get('If-Range');
+  if (range) upstreamHeaders.Range = range;
+  if (ifRange) upstreamHeaders['If-Range'] = ifRange;
+
+  const isHead = request.method === 'HEAD';
   const r = await fetch(targetUrl, {
+    method: isHead ? 'HEAD' : 'GET',
+    headers: upstreamHeaders,
     cf: version ? { cacheTtl: 86400, cacheEverything: true } : { cacheTtl: 30, cacheEverything: true },
   });
-  if (!r.ok) return Response.redirect(`${LATEST_DOWNLOAD}/${assetName}`, 302);
+  if (!r.ok && r.status !== 206) return Response.redirect(targetUrl, 302);
   const name = version ? `${downloadPrefix}-${version}.${ext}` : `${downloadPrefix}.${ext}`;
   const headers = {
     'Content-Type': contentType,
     'Content-Disposition': `attachment; filename="${name}"`,
-    'Cache-Control': 'no-store, must-revalidate',
+    'Cache-Control': 'private, no-cache',
+    'Accept-Ranges': r.headers.get('Accept-Ranges') || 'bytes',
     'X-Studio-Version': version || 'latest',
   };
-  const len = r.headers.get('Content-Length');
-  if (len) headers['Content-Length'] = len;
-  return new Response(r.body, { status: r.status, headers });
+  for (const h of ['Content-Length', 'Content-Range', 'ETag', 'Last-Modified']) {
+    const val = r.headers.get(h);
+    if (val) headers[h] = val;
+  }
+  return new Response(isHead ? null : r.body, { status: r.status, headers });
 }
 
 export default {
@@ -175,6 +249,15 @@ export default {
         },
       });
     }
+    if (pathname === '/tai-app/web-status') {
+      const st = await getWebStatus(ctx);
+      return new Response(request.method === 'HEAD' ? null : JSON.stringify({ online: st.online }), {
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+        },
+      });
+    }
     if (pathname === '/mac' || pathname === '/mac.sh' || pathname === '/tai-app/install.sh') {
       const body = MAC_INSTALL_SH.replace(/\r\n/g, '\n');
       return new Response(request.method === 'HEAD' ? null : body, {
@@ -185,13 +268,19 @@ export default {
       });
     }
     if (pathname === '/yt-dlp-studio.exe' || pathname === '/tai-app/win') {
-      return streamReleaseAsset(ctx, 'yt-dlp-studio.exe', 'yt-dlp-studio', 'exe', 'application/vnd.microsoft.portable-executable');
+      return streamReleaseAsset(request, ctx, 'yt-dlp-studio.exe', 'yt-dlp-studio', 'exe', 'application/vnd.microsoft.portable-executable');
     }
     if (pathname === '/yt-dlp-studio-macos.dmg' || pathname === '/tai-app/mac') {
-      return streamReleaseAsset(ctx, 'yt-dlp-studio-macos.dmg', 'yt-dlp-studio-macos', 'dmg', 'application/x-apple-diskimage');
+      return redirectReleaseAsset(ctx, 'yt-dlp-studio-macos.dmg');
     }
     if (pathname === '/yt-dlp-studio-macos-intel.dmg' || pathname === '/tai-app/mac-intel') {
-      return streamReleaseAsset(ctx, 'yt-dlp-studio-macos-intel.dmg', 'yt-dlp-studio-macos-intel', 'dmg', 'application/x-apple-diskimage');
+      return redirectReleaseAsset(ctx, 'yt-dlp-studio-macos-intel.dmg');
+    }
+    if (pathname === '/yt-dlp-studio-macos.zip') {
+      return redirectReleaseAsset(ctx, 'yt-dlp-studio-macos.zip');
+    }
+    if (pathname === '/yt-dlp-studio-macos-intel.zip') {
+      return redirectReleaseAsset(ctx, 'yt-dlp-studio-macos-intel.zip');
     }
     if (env?.ASSETS) {
       return env.ASSETS.fetch(request);

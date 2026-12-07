@@ -17,14 +17,18 @@ function createCachesMock() {
   };
 }
 
-test('Worker /latest.json caches at edge with SWR and serves fresh no-store headers', async () => {
+test('Worker /latest.json caches at edge with SWR, Mac redirects directly to CDN, Win supports Range', async () => {
   const cachesMock = createCachesMock();
   globalThis.caches = cachesMock;
 
   let currentVersion = '1.6.4';
+  let tunnelStatus = 200;
   const upstreamCalls = [];
   globalThis.fetch = async (url, init) => {
     upstreamCalls.push({ url: String(url), init });
+    if (String(url).includes('/api/config')) {
+      return new Response('{}', { status: tunnelStatus });
+    }
     if (String(url).includes('/latest.json')) {
       return new Response(JSON.stringify({
         version: currentVersion,
@@ -32,9 +36,24 @@ test('Worker /latest.json caches at edge with SWR and serves fresh no-store head
         sha256: 'abc123',
       }), { status: 200 });
     }
-    return new Response('BIN_PAYLOAD', {
+    if (init?.headers?.Range === 'bytes=0-3') {
+      return new Response('BIN_', {
+        status: 206,
+        headers: {
+          'Content-Length': '4',
+          'Content-Range': 'bytes 0-3/11',
+          'Accept-Ranges': 'bytes',
+          ETag: '"v165"',
+        },
+      });
+    }
+    return new Response(init?.method === 'HEAD' ? null : 'BIN_PAYLOAD', {
       status: 200,
-      headers: { 'Content-Length': '11' },
+      headers: {
+        'Content-Length': '11',
+        'Accept-Ranges': 'bytes',
+        ETag: '"v165"',
+      },
     });
   };
 
@@ -72,11 +91,13 @@ test('Worker /latest.json caches at edge with SWR and serves fresh no-store head
   const rFresh = await worker.fetch(new Request('https://ytdlp.luangroup.asia/latest.json?fresh=1'), {}, ctx);
   assert.equal((await rFresh.json()).version, '1.6.5');
 
-  // 5) Binary endpoints MUST fetch from immutable studio-v<version> tag (zero version skew)
+  // 5) Windows .exe endpoint streams from immutable studio-v<version> tag AND supports Range/ETag resume
   upstreamCalls.length = 0;
   const rExe = await worker.fetch(new Request('https://ytdlp.luangroup.asia/yt-dlp-studio.exe'), {}, ctx);
   assert.equal(rExe.status, 200);
   assert.equal(rExe.headers.get('Content-Disposition'), 'attachment; filename="yt-dlp-studio-1.6.5.exe"');
+  assert.equal(rExe.headers.get('Accept-Ranges'), 'bytes');
+  assert.equal(rExe.headers.get('ETag'), '"v165"');
   assert.equal(rExe.headers.get('X-Studio-Version'), '1.6.5');
   assert.equal(await rExe.text(), 'BIN_PAYLOAD');
   assert.equal(
@@ -84,23 +105,47 @@ test('Worker /latest.json caches at edge with SWR and serves fresh no-store head
     'https://github.com/luanlengoc1991-art/yt-dlp/releases/download/studio-v1.6.5/yt-dlp-studio.exe',
   );
 
-  // 6) macOS DMG endpoints (/tai-app/mac and /tai-app/mac-intel) also pin studio-v<version>
+  const rRange = await worker.fetch(
+    new Request('https://ytdlp.luangroup.asia/yt-dlp-studio.exe', { headers: { Range: 'bytes=0-3' } }),
+    {},
+    ctx,
+  );
+  assert.equal(rRange.status, 206);
+  assert.equal(rRange.headers.get('Content-Range'), 'bytes 0-3/11');
+  assert.equal(await rRange.text(), 'BIN_');
+
+  // 6) macOS DMG & ZIP endpoints redirect 302 directly to GitHub Release CDN (0 Worker body buffering, full CDN resume)
   upstreamCalls.length = 0;
-  const rMac = await worker.fetch(new Request('https://ytdlp.luangroup.asia/tai-app/mac'), {}, ctx);
-  assert.equal(rMac.headers.get('Content-Disposition'), 'attachment; filename="yt-dlp-studio-macos-1.6.5.dmg"');
+  const rMac = await worker.fetch(new Request('https://ytdlp.luangroup.asia/yt-dlp-studio-macos.dmg'), {}, ctx);
+  assert.equal(rMac.status, 302);
+  assert.equal(rMac.headers.get('X-Studio-Version'), '1.6.5');
   assert.equal(
-    upstreamCalls[0].url,
+    rMac.headers.get('Location'),
     'https://github.com/luanlengoc1991-art/yt-dlp/releases/download/studio-v1.6.5/yt-dlp-studio-macos.dmg',
   );
+  assert.equal(upstreamCalls.length, 0);
 
-  // 7) /mac bash installer pulls versioned studio-v${LATEST_VER} release
+  const rMacIntel = await worker.fetch(new Request('https://ytdlp.luangroup.asia/tai-app/mac-intel'), {}, ctx);
+  assert.equal(rMacIntel.status, 302);
+  assert.equal(
+    rMacIntel.headers.get('Location'),
+    'https://github.com/luanlengoc1991-art/yt-dlp/releases/download/studio-v1.6.5/yt-dlp-studio-macos-intel.dmg',
+  );
+
+  // 7) /mac bash installer reuses already-downloaded DMG/app and pulls versioned studio-v${LATEST_VER} release
   const rSh = await worker.fetch(new Request('https://ytdlp.luangroup.asia/mac'), {}, ctx);
   assert.equal(rSh.status, 200);
   const shText = await rSh.text();
   assert.match(shText, /studio-v\$\{LATEST_VER\}/);
-  assert.match(shText, /latest\.json\?t=\$\(date \+%s\)/);
+  assert.match(shText, /LOCAL_VER="\$\(ver_of "\$LOCAL_SRC"\)"/);
+  assert.match(shText, /--retry 3/);
 
-  // 8) /tai-app delegates to env.ASSETS.fetch
+  // 8) /tai-app/web-status reports live tunnel availability with SWR
+  const rWeb = await worker.fetch(new Request('https://ytdlp.luangroup.asia/tai-app/web-status'), {}, ctx);
+  assert.equal(rWeb.status, 200);
+  assert.deepEqual(await rWeb.json(), { online: true });
+
+  // 9) /tai-app delegates to env.ASSETS.fetch
   let assetFetched = false;
   const env = {
     ASSETS: {
