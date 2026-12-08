@@ -88,8 +88,12 @@ else
   mv "$TMP_DIR/out/yt-dlp Studio.app" "$APP_DEST"
 fi
 
-echo "-> Dang go chan bao mat macOS (Gatekeeper) & ky lai chuan Apple Silicon..."
+echo "-> Dang chuan bi thu muc du lieu & ky lai chuan Apple Silicon..."
+mkdir -p "$HOME/Library/Application Support/yt-dlp-studio/webview"
 xattr -cr "$APP_DEST" 2>/dev/null || true
+find "$APP_DEST" -type f \\( -name "*.so" -o -name "*.dylib" \\) 2>/dev/null | while IFS= read -r f; do
+  codesign --force --sign - "$f" >/dev/null 2>&1 || true
+done
 find "$APP_DEST/Contents/Resources/tools" -type f -maxdepth 1 2>/dev/null | while IFS= read -r f; do
   chmod +x "$f" 2>/dev/null || true
   codesign --force --sign - "$f" >/dev/null 2>&1 || true
@@ -114,11 +118,25 @@ for _i in 1 2 3 4 5 6 7 8 9 10; do
 done
 if [ "$READY" = "1" ]; then
   echo "-> ✓ yt-dlp Studio dang chay thanh cong!"
-elif ! pgrep -f "yt-dlp Studio.app/Contents/MacOS" >/dev/null 2>&1; then
-  echo "-> Khoi chay du phong va mo trinh duyet..."
-  nohup "$APP_DEST/Contents/MacOS/yt-dlp Studio" >/dev/null 2>&1 &
-  sleep 2
-  open "http://127.0.0.1:8765" >/dev/null 2>&1 || true
+else
+  echo "-> Cua so goc chua len, dang khoi chay che do tuong thich va mo trinh duyet..."
+  LOG_FILE="$HOME/Library/Application Support/yt-dlp-studio/startup.log"
+  pkill -f "yt-dlp Studio.app/Contents/MacOS" 2>/dev/null || true
+  nohup "$APP_DEST/Contents/MacOS/yt-dlp Studio" --no-browser >"$LOG_FILE" 2>&1 </dev/null &
+  for _j in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fsS --max-time 1 "http://127.0.0.1:8765/api/config" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$READY" = "1" ]; then
+    open "http://127.0.0.1:8765" >/dev/null 2>&1 || true
+    echo "-> ✓ Da mo yt-dlp Studio tren trinh duyet (http://127.0.0.1:8765)!"
+  else
+    echo "-> ! Khong khoi chay duoc app. Chi tiet loi ($LOG_FILE):"
+    tail -n 20 "$LOG_FILE" 2>/dev/null || true
+  fi
 fi
 echo "======================================================"
 echo "  Xong! Tu nay chi can mo yt-dlp Studio trong Applications."
