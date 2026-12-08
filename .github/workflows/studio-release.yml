@@ -137,121 +137,59 @@ jobs:
           compression-level: 0
 
   macos:
-    name: Build MacBook Universal2 (M1-M6 & Intel)
+    name: Build MacBook Native (${{ matrix.label }})
     needs: [prepare]
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Apple Silicon M1-M6 (arm64)
+            runner: macos-14
+            asset_base: yt-dlp-studio-macos
+            tools_zip: studio-tools-macos-arm64.zip
+            ff_arch: darwin-arm64
+            deno_arch: aarch64-apple-darwin
+            exp_arch: arm64
+          - label: Intel (x86_64)
+            runner: macos-15-intel
+            asset_base: yt-dlp-studio-macos-intel
+            tools_zip: studio-tools-macos-x64.zip
+            ff_arch: darwin-x64
+            deno_arch: x86_64-apple-darwin
+            exp_arch: x86_64
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     env:
       STUDIO_VER: ${{ needs.prepare.outputs.version }}
       REPO: ${{ github.repository }}
+      ASSET_BASE: ${{ matrix.asset_base }}
+      TOOLS_ZIP: ${{ matrix.tools_zip }}
+      FF_ARCH: ${{ matrix.ff_arch }}
+      DENO_ARCH: ${{ matrix.deno_arch }}
+      EXP_ARCH: ${{ matrix.exp_arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Cai Python 3.13 Universal2 va thu vien da kien truc
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Cai thu vien native theo dung kien truc Mac
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL "https://www.python.org/ftp/python/3.13.3/python-3.13.3-macos11.pkg" -o /tmp/python313.pkg
-          sudo installer -pkg /tmp/python313.pkg -target /
-          PY313="/Library/Frameworks/Python.framework/Versions/3.13/bin/python3"
-          "$PY313" -m venv /tmp/icon-venv
-          /tmp/icon-venv/bin/python -m pip install -U pip pillow
+          echo "Runner arch: $(uname -m) (expected: $EXP_ARCH)"
+          python -m pip install -U pip pillow pyinstaller==6.22.0
+          python -m pip install -e ".[default,curl-cffi]" pywebview==6.2.1
 
-          "$PY313" -m venv /tmp/studio-venv
-          /tmp/studio-venv/bin/python -m pip install -U pip delocate pyinstaller==6.22.0
-          /tmp/studio-venv/bin/python -m pip install -e ".[default,curl-cffi]" pywebview==6.2.1
-
-          /tmp/studio-venv/bin/python - <<'PY'
-          import email
-          import os
-          import shutil
-          import subprocess
-          import sys
-          import sysconfig
-          import tempfile
-          from pathlib import Path
-
-          sp = Path(sysconfig.get_paths()['purelib'])
-          skip_pkgs = {'pyinstaller', 'pyinstaller-hooks-contrib', 'delocate', 'macholib', 'altgraph', 'pip', 'setuptools'}
-
-          def archs_of(path):
-              out = subprocess.check_output(['lipo', '-archs', str(path)], text=True).split()
-              return set(out)
-
-          # Tim cac package co file .so/.dylib chi co 1 kien truc va doi sang wheel universal2 (hoac gop bang delocate-merge)
-          for dist in sorted(sp.glob('*.dist-info')):
-              meta = email.message_from_bytes((dist / 'METADATA').read_bytes())
-              name = (meta.get('Name') or '').strip()
-              ver = (meta.get('Version') or '').strip()
-              if not name or name.lower().replace('_', '-') in skip_pkgs:
-                  continue
-              rec = dist / 'RECORD'
-              if not rec.is_file():
-                  continue
-              bins = []
-              for line in rec.read_text(encoding='utf-8', errors='ignore').splitlines():
-                  rel = line.split(',', 1)[0]
-                  p = (sp / rel).resolve()
-                  if p.is_file() and p.suffix in ('.so', '.dylib'):
-                      bins.append(p)
-              if not bins or all({'x86_64', 'arm64'} <= archs_of(b) for b in bins):
-                  continue
-
-              print(f'Universalizing {name}=={ver}...')
-              with tempfile.TemporaryDirectory() as td:
-                  td_path = Path(td)
-                  u_cmd = [
-                      sys.executable, '-m', 'pip', 'download', '--no-deps', '--only-binary=:all:',
-                      '--platform=macosx_10_9_universal2', '--platform=macosx_10_13_universal2',
-                      '--platform=macosx_10_15_universal2', '--platform=macosx_11_0_universal2',
-                      '-d', str(td_path), f'{name}=={ver}',
-                  ]
-                  if subprocess.run(u_cmd, capture_output=True).returncode == 0 and list(td_path.glob('*.whl')):
-                      whl = next(td_path.glob('*.whl'))
-                      subprocess.run([sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps', str(whl)], check=True)
-                      continue
-
-                  x_dir = td_path / 'x64'
-                  a_dir = td_path / 'arm64'
-                  m_dir = td_path / 'merged'
-                  x_dir.mkdir()
-                  a_dir.mkdir()
-                  m_dir.mkdir()
-                  subprocess.run([
-                      sys.executable, '-m', 'pip', 'download', '--no-deps', '--only-binary=:all:',
-                      '--platform=macosx_10_9_x86_64', '--platform=macosx_10_13_x86_64', '--platform=macosx_10_15_x86_64',
-                      '-d', str(x_dir), f'{name}=={ver}',
-                  ], check=True)
-                  subprocess.run([
-                      sys.executable, '-m', 'pip', 'download', '--no-deps', '--only-binary=:all:',
-                      '--platform=macosx_11_0_arm64', '--platform=macosx_14_0_arm64',
-                      '-d', str(a_dir), f'{name}=={ver}',
-                  ], check=True)
-                  w_x = next(x_dir.glob('*.whl'))
-                  w_a = next(a_dir.glob('*.whl'))
-                  subprocess.run([sys.executable, '-m', 'delocate.cmd.delocate_merge', str(w_x), str(w_a), '-w', str(m_dir)], check=True)
-                  w_m = next(m_dir.glob('*.whl'))
-                  subprocess.run([sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps', str(w_m)], check=True)
-
-          bad = []
-          for p in sp.rglob('*'):
-              if p.is_file() and p.suffix in ('.so', '.dylib') and not any(k in p.parts for k in ('PyInstaller', 'delocate')):
-                  a = archs_of(p)
-                  if not ({'x86_64', 'arm64'} <= a):
-                      bad.append((str(p.relative_to(sp)), a))
-          if bad:
-              raise RuntimeError(f'Single-arch binaries remain in site-packages: {bad}')
-          print('All runtime C-extensions verified universal2 (x86_64 + arm64)!')
-          PY
-
-      - name: Build yt-dlp Studio.app Universal2 va dong goi DMG day du (kem ffmpeg + deno)
+      - name: Build yt-dlp Studio.app native, ky so bottom-up, kiem thu chay that va dong goi DMG
         shell: bash
         run: |
           set -euo pipefail
-          /tmp/icon-venv/bin/python - <<'PY'
+          python - <<'PY'
           import os
           import re
           import subprocess
@@ -273,34 +211,41 @@ jobs:
               im.save('build/logo.icns')
           PY
 
-          /tmp/studio-venv/bin/python devscripts/make_lazy_extractors.py
-          /tmp/studio-venv/bin/python -m PyInstaller --noconfirm --onedir --windowed \
-            --target-architecture universal2 --log-level WARN --name "yt-dlp Studio" \
+          python devscripts/make_lazy_extractors.py
+          python -m PyInstaller --noconfirm --onedir --windowed \
+            --log-level WARN --name "yt-dlp Studio" \
             --icon "$PWD/build/logo.icns" \
             --osx-bundle-identifier asia.luangroup.ytdlp-studio \
             --additional-hooks-dir="$PWD/yt_dlp/__pyinstaller" \
             --add-data "$PWD/gui/index.html:gui" --add-data "$PWD/gui/login.html:gui" \
-            --collect-all webview --add-data "$PWD/devscripts/logo.ico:devscripts" \
+            --collect-all webview \
+            --hidden-import webview.platforms.cocoa \
+            --hidden-import AppKit --hidden-import Foundation --hidden-import WebKit \
+            --hidden-import Quartz --hidden-import objc --hidden-import UniformTypeIdentifiers \
+            --add-data "$PWD/devscripts/logo.ico:devscripts" \
             --exclude-module setuptools --exclude-module PIL \
             --distpath dist --workpath build/studio --specpath build/studio gui/server.py
 
-          /tmp/studio-venv/bin/python - <<'PY'
+          python - <<'PY'
           import gzip
+          import json
           import os
           import plistlib
           import shutil
           import subprocess
+          import time
           import urllib.request
           import zipfile
           from pathlib import Path
 
-          base_app = Path('dist/yt-dlp Studio.app')
-          main_bin = base_app / 'Contents' / 'MacOS' / 'yt-dlp Studio'
+          app = Path('dist/yt-dlp Studio.app')
+          main_bin = app / 'Contents' / 'MacOS' / 'yt-dlp Studio'
+          exp_arch = os.environ['EXP_ARCH']
           archs = set(subprocess.check_output(['lipo', '-archs', str(main_bin)], text=True).split())
-          if not ({'x86_64', 'arm64'} <= archs):
-              raise RuntimeError(f'App binary is not universal2: {archs}')
+          if exp_arch not in archs:
+              raise RuntimeError(f'App binary arch mismatch: expected {exp_arch}, got {archs}')
 
-          plist_path = base_app / 'Contents' / 'Info.plist'
+          plist_path = app / 'Contents' / 'Info.plist'
           info = plistlib.loads(plist_path.read_bytes())
           info['CFBundleShortVersionString'] = os.environ['STUDIO_VER']
           info['CFBundleVersion'] = os.environ['STUDIO_VER']
@@ -308,97 +253,133 @@ jobs:
           info['LSMinimumSystemVersion'] = '11.0'
           plist_path.write_bytes(plistlib.dumps(info))
 
+          tdir = app / 'Contents' / 'Resources' / 'tools'
+          tdir.mkdir(parents=True, exist_ok=True)
+          zpath = Path('build/tools.zip')
+          repo = os.environ['REPO']
+          tools_zip = os.environ['TOOLS_ZIP']
+          ff_arch = os.environ['FF_ARCH']
+          deno_arch = os.environ['DENO_ARCH']
+          try:
+              url = f'https://github.com/{repo}/releases/download/studio-tools-v1/{tools_zip}'
+              req = urllib.request.Request(url, headers={'User-Agent': 'yt-dlp-studio-ci'})
+              with urllib.request.urlopen(req, timeout=90) as r, open(zpath, 'wb') as f:
+                  shutil.copyfileobj(r, f)
+              with zipfile.ZipFile(zpath) as zf:
+                  zf.extractall(tdir)
+              zpath.unlink(missing_ok=True)
+          except Exception:
+              for name in ('ffmpeg', 'ffprobe'):
+                  u = f'https://github.com/eugeneware/ffmpeg-static/releases/latest/download/{name}-{ff_arch}.gz'
+                  req = urllib.request.Request(u, headers={'User-Agent': 'yt-dlp-studio-ci'})
+                  with urllib.request.urlopen(req, timeout=90) as r, gzip.GzipFile(fileobj=r) as gz, open(tdir / name, 'wb') as f:
+                      shutil.copyfileobj(gz, f)
+              du = f'https://github.com/denoland/deno/releases/latest/download/deno-{deno_arch}.zip'
+              req = urllib.request.Request(du, headers={'User-Agent': 'yt-dlp-studio-ci'})
+              with urllib.request.urlopen(req, timeout=90) as r, open(zpath, 'wb') as f:
+                  shutil.copyfileobj(r, f)
+              with zipfile.ZipFile(zpath) as zf:
+                  zf.extract('deno', tdir)
+              zpath.unlink(missing_ok=True)
+
+          for b in ('ffmpeg', 'ffprobe', 'deno'):
+              bp = tdir / b
+              os.chmod(bp, 0o755)
+              b_archs = set(subprocess.check_output(['lipo', '-archs', str(bp)], text=True).split())
+              if exp_arch not in b_archs:
+                  raise RuntimeError(f'{b} arch mismatch: expected {exp_arch}, got {b_archs}')
+
+          # Ky so ad-hoc bottom-up (tu trong ra ngoai) de Apple Silicon AMFI khong bao gio SIGKILL
+          subprocess.run(['xattr', '-cr', str(app)], check=False)
+          for p in sorted(app.rglob('*'), key=lambda x: len(x.parts), reverse=True):
+              if p.is_symlink() or not p.is_file():
+                  continue
+              if p.suffix in ('.so', '.dylib') or p.parent == tdir:
+                  subprocess.run(['codesign', '--force', '--sign', '-', str(p)], check=True)
+          subprocess.run(['codesign', '--force', '--deep', '--sign', '-', str(app)], check=True)
+          subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
+
+          # Kiem thu chay that tren phan cung native (ca M1 arm64 lan Intel x86_64!)
+          subprocess.run([str(tdir / 'ffmpeg'), '-version'], check=True, stdout=subprocess.DEVNULL)
+          subprocess.run([str(tdir / 'ffprobe'), '-version'], check=True, stdout=subprocess.DEVNULL)
+          subprocess.run([str(tdir / 'deno'), '--version'], check=True, stdout=subprocess.DEVNULL)
+          subprocess.run([str(main_bin), '--smoke-test'], check=True)
+
+          # Kiem thu khoi dong may chu thuc te trong app bundle -> /api/config -> /api/quit
+          env = dict(os.environ, YTDLP_STUDIO_PORT='18765')
+          proc = subprocess.Popen([str(main_bin), '--no-browser'], env=env)
+          try:
+              ok = False
+              for _ in range(40):
+                  if proc.poll() is not None:
+                      raise RuntimeError(f'App exited prematurely with code {proc.returncode}')
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:18765/api/config', timeout=2) as r:
+                          cfg = json.loads(r.read().decode('utf-8'))
+                          if cfg.get('studio_version') == os.environ['STUDIO_VER']:
+                              ok = True
+                              print(f"Live server boot OK on {exp_arch}: studio_version={cfg['studio_version']}, has_ffmpeg={cfg.get('has_ffmpeg')}")
+                              break
+                  except Exception:
+                      time.sleep(0.25)
+              if not ok:
+                  raise RuntimeError('App server did not respond on 127.0.0.1:18765/api/config')
+          finally:
+              try:
+                  req = urllib.request.Request('http://127.0.0.1:18765/api/quit', data=b'{}', method='POST', headers={'Content-Type': 'application/json', 'X-Studio': '1'})
+                  urllib.request.urlopen(req, timeout=2).read()
+              except Exception:
+                  pass
+              try:
+                  proc.wait(timeout=5)
+              except Exception:
+                  proc.kill()
+
           out_dir = Path('out')
           out_dir.mkdir(parents=True, exist_ok=True)
-          repo = os.environ['REPO']
+          asset_base = os.environ['ASSET_BASE']
           ver = os.environ['STUDIO_VER']
 
+          subprocess.run([
+              'ditto', '-c', '-k', '--sequesterRsrc', '--keepParent',
+              str(app), str(out_dir / f'{asset_base}.zip'),
+          ], check=True)
+
           readme_txt = (
-              'HUONG DAN MO YT-DLP STUDIO LAN DAU TREN MACBOOK (macOS 15 / 26)\n'
-              '================================================================\n\n'
-              'BUOC 1: Keo bieu tuong "yt-dlp Studio" tha vao thu muc "Applications".\n'
-              'BUOC 2: Mo "yt-dlp Studio" trong Applications -> neu hien bang\n'
-              '        "yt-dlp Studio chua duoc mo", bam nut "Xong" (Done).\n'
-              'BUOC 3: Mo Cai dat he thong (System Settings) -> Quyen rieng tu & Bao mat\n'
-              '        (Privacy & Security) -> keo xuong duoi bam "Van mo" (Open Anyway).\n\n'
-              'Hoac nhanh hon: mo Terminal, dan lenh sau va nhan Enter:\n'
-              '  curl -fsSL https://ytdlp.luangroup.asia/mac | bash\n'
+              'HUONG DAN CAI & MO YT-DLP STUDIO TREN MACBOOK (CHI LAM 1 LAN DAU)\n'
+              '=================================================================\n\n'
+              'CACH NHANH NHAT (10 GIAY - TU CAI & MO APP LUON):\n'
+              '  1. Nhan Command + Phim cach -> go Terminal -> nhan Enter\n'
+              '  2. Dan hoac go lenh sau roi nhan Enter:\n\n'
+              '     curl -fsSL https://ytdlp.luangroup.asia/mac | bash\n\n'
+              '-----------------------------------------------------------------\n'
+              'HOAC CAI THU CONG (3 BUOC):\n'
+              '  1. Keo bieu tuong "yt-dlp Studio" tha vao thu muc "Applications".\n'
+              '  2. Mo "yt-dlp Studio" trong Applications -> neu hien bang canh bao\n'
+              '     thi bam nut "Xong" (KHONG bam Chuyen vao Thung rac).\n'
+              '  3. Mo Cai dat he thong -> Quyen rieng tu & Bao mat -> keo xuong\n'
+              '     duoi cung bam "Van mo" (Open Anyway) -> xong!\n'
           )
 
-          variants = [
-              ('yt-dlp-studio-macos-intel', 'studio-tools-macos-x64.zip', 'darwin-x64', 'x86_64-apple-darwin', 'x86_64', True),
-              ('yt-dlp-studio-macos', 'studio-tools-macos-arm64.zip', 'darwin-arm64', 'aarch64-apple-darwin', 'arm64', False),
-          ]
-
-          for asset_base, tools_zip, ff_arch, deno_arch, exp_arch, run_smoke in variants:
-              work = Path(f'build/pkg_{exp_arch}')
-              shutil.rmtree(work, ignore_errors=True)
-              app = work / 'yt-dlp Studio.app'
-              shutil.copytree(base_app, app, symlinks=True)
-              tdir = app / 'Contents' / 'Resources' / 'tools'
-              tdir.mkdir(parents=True, exist_ok=True)
-              zpath = work / 'tools.zip'
-              try:
-                  url = f'https://github.com/{repo}/releases/download/studio-tools-v1/{tools_zip}'
-                  req = urllib.request.Request(url, headers={'User-Agent': 'yt-dlp-studio-ci'})
-                  with urllib.request.urlopen(req, timeout=90) as r, open(zpath, 'wb') as f:
-                      shutil.copyfileobj(r, f)
-                  with zipfile.ZipFile(zpath) as zf:
-                      zf.extractall(tdir)
-                  zpath.unlink(missing_ok=True)
-              except Exception:
-                  for name in ('ffmpeg', 'ffprobe'):
-                      u = f'https://github.com/eugeneware/ffmpeg-static/releases/latest/download/{name}-{ff_arch}.gz'
-                      req = urllib.request.Request(u, headers={'User-Agent': 'yt-dlp-studio-ci'})
-                      with urllib.request.urlopen(req, timeout=90) as r, gzip.GzipFile(fileobj=r) as gz, open(tdir / name, 'wb') as f:
-                          shutil.copyfileobj(gz, f)
-                  du = f'https://github.com/denoland/deno/releases/latest/download/deno-{deno_arch}.zip'
-                  req = urllib.request.Request(du, headers={'User-Agent': 'yt-dlp-studio-ci'})
-                  with urllib.request.urlopen(req, timeout=90) as r, open(zpath, 'wb') as f:
-                      shutil.copyfileobj(r, f)
-                  with zipfile.ZipFile(zpath) as zf:
-                      zf.extract('deno', tdir)
-                  zpath.unlink(missing_ok=True)
-
-              for b in ('ffmpeg', 'ffprobe', 'deno'):
-                  bp = tdir / b
-                  os.chmod(bp, 0o755)
-                  b_archs = set(subprocess.check_output(['lipo', '-archs', str(bp)], text=True).split())
-                  if exp_arch not in b_archs:
-                      raise RuntimeError(f'{b} arch mismatch: expected {exp_arch}, got {b_archs}')
-                  subprocess.run(['codesign', '--force', '--sign', '-', str(bp)], check=True)
-
-              subprocess.run(['codesign', '--force', '--deep', '--sign', '-', str(app)], check=True)
-              subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
-
-              if run_smoke:
-                  subprocess.run([str(tdir / 'ffmpeg'), '-version'], check=True, stdout=subprocess.DEVNULL)
-                  subprocess.run([str(tdir / 'ffprobe'), '-version'], check=True, stdout=subprocess.DEVNULL)
-                  subprocess.run([str(tdir / 'deno'), '--version'], check=True, stdout=subprocess.DEVNULL)
-                  subprocess.run([str(app / 'Contents' / 'MacOS' / 'yt-dlp Studio'), '--smoke-test'], check=True)
-
-              subprocess.run([
-                  'ditto', '-c', '-k', '--sequesterRsrc', '--keepParent',
-                  str(app), str(out_dir / f'{asset_base}.zip'),
-              ], check=True)
-
-              dmg_stage = work / 'dmg'
-              dmg_stage.mkdir(parents=True, exist_ok=True)
-              shutil.copytree(app, dmg_stage / 'yt-dlp Studio.app', symlinks=True)
-              os.symlink('/Applications', dmg_stage / 'Applications')
-              (dmg_stage / 'Cach Mo Lan Dau Tren Mac.txt').write_text(readme_txt, encoding='utf-8')
-              subprocess.run([
-                  'hdiutil', 'create', '-volname', f'yt-dlp Studio {ver}',
-                  '-srcfolder', str(dmg_stage), '-ov', '-format', 'UDZO',
-                  str(out_dir / f'{asset_base}.dmg'),
-              ], check=True)
-              print(f'Built {asset_base}.dmg & .zip successfully!')
+          dmg_stage = Path('build/dmg')
+          shutil.rmtree(dmg_stage, ignore_errors=True)
+          dmg_stage.mkdir(parents=True, exist_ok=True)
+          shutil.copytree(app, dmg_stage / 'yt-dlp Studio.app', symlinks=True)
+          os.symlink('/Applications', dmg_stage / 'Applications')
+          (dmg_stage / 'Cach Mo Lan Dau Tren Mac.txt').write_text(readme_txt, encoding='utf-8')
+          dmg_path = out_dir / f'{asset_base}.dmg'
+          subprocess.run([
+              'hdiutil', 'create', '-volname', f'yt-dlp Studio {ver}',
+              '-srcfolder', str(dmg_stage), '-ov', '-format', 'UDZO',
+              str(dmg_path),
+          ], check=True)
+          print(f'Built & verified native {asset_base}.dmg & .zip on {exp_arch} successfully!')
           PY
 
-      - name: Tai len artifact MacBook
+      - name: Tai len artifact MacBook (${{ matrix.exp_arch }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: studio-bin-macos
+          name: studio-bin-macos-${{ matrix.exp_arch }}
           path: out/*
           compression-level: 0
 

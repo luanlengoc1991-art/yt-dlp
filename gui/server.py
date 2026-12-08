@@ -1525,44 +1525,49 @@ def dark_titlebar(title):
 
 
 def native_window(url):
-    """Cửa sổ riêng của app (WebView2 có sẵn trên Windows 10/11), mở phóng to; chặn tới khi người dùng đóng cửa sổ.
-    Không có pywebview / WebView2 thì trả False để mở bằng trình duyệt như cũ."""
+    """Cửa sổ riêng của app (WebView2 trên Windows, WKWebView/Cocoa trên macOS), mở phóng to; chặn tới khi người dùng đóng cửa sổ.
+    Không có pywebview / WebView thì trả False để mở bằng trình duyệt như cũ."""
     try:
         import webview
-    except Exception:
+    except Exception as e:
+        print('Không nạp được pywebview, dùng trình duyệt:', e)
         return False
     try:
-        icon = None
+        webview_dir = APP_DATA_DIR / 'webview'
+        webview_dir.mkdir(parents=True, exist_ok=True)
+        title = f'yt-dlp Studio {STUDIO_VERSION}'
+        win = webview.create_window(title, url, width=1440, height=940, min_size=(960, 640),
+                                    maximized=True, background_color='#0b0d12', text_select=True)
+        start_kw = {'private_mode': False, 'storage_path': str(webview_dir)}
         if os.name == 'nt':
+            icon = None
             base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
             for cand in (base / 'devscripts' / 'logo.ico', base / 'logo.ico'):
                 if cand.is_file():
                     icon = str(cand)
                     break
-        title = f'yt-dlp Studio {STUDIO_VERSION}'
-        win = webview.create_window(title, url, width=1440, height=940, min_size=(960, 640),
-                                    maximized=True, background_color='#0b0d12', text_select=True)
-        if os.name == 'nt':
             win.events.shown += lambda: threading.Thread(target=dark_titlebar, args=(title,), daemon=True).start()
-        start_kw = {'private_mode': False, 'icon': icon, 'storage_path': str(APP_DATA_DIR / 'webview')}
-        if os.name == 'nt':
+            start_kw['icon'] = icon
             start_kw['gui'] = 'edgechromium'
         webview.start(**start_kw)
         return True
     except Exception as e:
+        import traceback
         print('Không mở được cửa sổ riêng, dùng trình duyệt:', e)
+        traceback.print_exc()
         return False
 
 
 def open_window(url):
-    """Mở giao diện thành cửa sổ ứng dụng riêng (không tab, không thanh địa chỉ), phóng to hết màn hình."""
+    """Mở giao diện thành cửa sổ ứng dụng riêng (Windows) hoặc mở thẳng trình duyệt lên tiền cảnh (macOS)."""
+    if sys.platform == 'darwin':
+        subprocess.Popen(['open', url])
+        return
     browser = find_browser()
     if browser:
         subprocess.Popen([browser, f'--app={url}', '--start-maximized', '--new-window'])
         if os.name == 'nt':
             threading.Thread(target=maximize_window, args=('yt-dlp Studio',), daemon=False).start()
-    elif sys.platform == 'darwin':
-        subprocess.Popen(['open', url])
     else:
         webbrowser.open(url)
 
@@ -1587,10 +1592,17 @@ def watchdog(after_update=False):
 
 
 def main():
-    # Bản exe không có console: tránh lỗi khi có thứ gì đó ghi ra stdout/stderr
+    # Đảm bảo thư mục dữ liệu tồn tại ngay khi khởi động; bản đóng gói không có console ghi log vào startup.log để dễ chẩn đoán.
+    log_stream = None
+    with contextlib.suppress(OSError):
+        APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        if sys.stdout is None or sys.stderr is None:
+            log_path = APP_DATA_DIR / 'startup.log'
+            mode = 'w' if (log_path.is_file() and log_path.stat().st_size > 262144) else 'a'
+            log_stream = open(log_path, mode, encoding='utf-8', buffering=1)
     for name in ('stdout', 'stderr'):
         if getattr(sys, name) is None:
-            setattr(sys, name, open(os.devnull, 'w', encoding='utf-8'))
+            setattr(sys, name, log_stream or open(os.devnull, 'w', encoding='utf-8'))
         else:
             # App khác bật nền với stdout là NUL / ống: Windows dùng cp1252, in chữ "đ" làm sập app.
             with contextlib.suppress(Exception):
@@ -1610,9 +1622,15 @@ def main():
         if not os.path.isfile(_cf.where()):
             raise RuntimeError('Missing certifi CA bundle')
         if sys.platform == 'darwin':
+            import AppKit  # noqa: F401
+            import Foundation  # noqa: F401
+            import WebKit  # noqa: F401
+            import objc  # noqa: F401
+            import webview.platforms.cocoa  # noqa: F401
             for req_bin in ('ffmpeg', 'ffprobe', 'deno'):
-                if not shutil.which(req_bin):
-                    raise RuntimeError(f'Missing bundled macOS tool: {req_bin}')
+                found = shutil.which(req_bin)
+                if not found or not _mac_bin_usable(Path(found), '--version' if req_bin == 'deno' else '-version'):
+                    raise RuntimeError(f'Missing or unusable bundled macOS tool: {req_bin} ({found})')
         print(f'yt-dlp-studio {STUDIO_VERSION} ({YTDLP_VERSION}) OK on {sys.platform}/{platform.machine()}')
         return
 

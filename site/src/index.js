@@ -32,6 +32,14 @@ ver_of() {
   fi
 }
 
+arch_ok() {
+  local bin="$1/Contents/MacOS/yt-dlp Studio"
+  [ -f "$bin" ] || return 1
+  local host_arch="$(uname -m)"
+  local bin_archs="$(lipo -archs "$bin" 2>/dev/null || true)"
+  echo " $bin_archs " | grep -q " $host_arch "
+}
+
 LATEST_VER="$(curl -fsSL --max-time 10 "https://ytdlp.luangroup.asia/latest.json?t=$(date +%s)" 2>/dev/null | grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | cut -d'"' -f4 || true)"
 
 LOCAL_SRC=""
@@ -53,10 +61,10 @@ fi
 
 pkill -f "yt-dlp Studio.app/Contents/MacOS" 2>/dev/null || true
 
-if [ -d "$APP_DEST" ] && { [ -z "$LATEST_VER" ] || [ "$INSTALLED_VER" = "$LATEST_VER" ]; }; then
+if [ -d "$APP_DEST" ] && arch_ok "$APP_DEST" && { [ -z "$LATEST_VER" ] || [ "$INSTALLED_VER" = "$LATEST_VER" ]; }; then
   echo "-> Da co phien ban moi nhat (\${INSTALLED_VER:-hien tai}) trong Applications, dang mo khoa Gatekeeper..."
-elif [ -n "$LOCAL_SRC" ] && { [ -z "$LATEST_VER" ] || [ "$LOCAL_VER" = "$LATEST_VER" ]; }; then
-  echo "-> Phat hien ban yt-dlp Studio \${LOCAL_VER:+(v$LOCAL_VER)} da tai san tren may, dang cai vao Applications..."
+elif [ -n "$LOCAL_SRC" ] && arch_ok "$LOCAL_SRC" && { [ -z "$LATEST_VER" ] || [ "$LOCAL_VER" = "$LATEST_VER" ]; }; then
+  echo "-> Phat hien ban yt-dlp Studio \${LOCAL_VER:+(v$LOCAL_VER)} da tai san dung chip, dang cai vao Applications..."
   rm -rf "$APP_DEST"
   ditto "$LOCAL_SRC" "$APP_DEST"
 else
@@ -67,10 +75,10 @@ else
   fi
   if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then
     ZIP_URL="\${BASE_DL}/yt-dlp-studio-macos.zip"
-    echo "-> Nhan dien Mac chip Apple Silicon ($ARCH) - dang tai ban M1-M6 \${LATEST_VER:+(v$LATEST_VER)}..."
+    echo "-> Nhan dien Mac chip Apple Silicon ($ARCH) - dang tai ban native M1-M6 \${LATEST_VER:+(v$LATEST_VER)}..."
   else
     ZIP_URL="\${BASE_DL}/yt-dlp-studio-macos-intel.zip"
-    echo "-> Nhan dien Mac chip Intel ($ARCH) - dang tai ban Intel \${LATEST_VER:+(v$LATEST_VER)}..."
+    echo "-> Nhan dien Mac chip Intel ($ARCH) - dang tai ban native Intel \${LATEST_VER:+(v$LATEST_VER)}..."
   fi
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
@@ -80,8 +88,12 @@ else
   mv "$TMP_DIR/out/yt-dlp Studio.app" "$APP_DEST"
 fi
 
-echo "-> Dang go chan bao mat macOS (Gatekeeper)..."
+echo "-> Dang go chan bao mat macOS (Gatekeeper) & ky lai chuan Apple Silicon..."
 xattr -cr "$APP_DEST" 2>/dev/null || true
+find "$APP_DEST/Contents/Resources/tools" -type f -maxdepth 1 2>/dev/null | while IFS= read -r f; do
+  chmod +x "$f" 2>/dev/null || true
+  codesign --force --sign - "$f" >/dev/null 2>&1 || true
+done
 codesign --force --deep --sign - "$APP_DEST" >/dev/null 2>&1 || true
 
 for v in "/Volumes/yt-dlp Studio"*; do
@@ -92,6 +104,22 @@ done
 
 echo "-> Hoan tat! Dang mo yt-dlp Studio \${LATEST_VER:+(v$LATEST_VER)}..."
 open "$APP_DEST"
+READY=0
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+  if curl -fsS --max-time 1 "http://127.0.0.1:8765/api/config" >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 0.5
+done
+if [ "$READY" = "1" ]; then
+  echo "-> ✓ yt-dlp Studio dang chay thanh cong!"
+elif ! pgrep -f "yt-dlp Studio.app/Contents/MacOS" >/dev/null 2>&1; then
+  echo "-> Khoi chay du phong va mo trinh duyet..."
+  nohup "$APP_DEST/Contents/MacOS/yt-dlp Studio" >/dev/null 2>&1 &
+  sleep 2
+  open "http://127.0.0.1:8765" >/dev/null 2>&1 || true
+fi
 echo "======================================================"
 echo "  Xong! Tu nay chi can mo yt-dlp Studio trong Applications."
 echo "======================================================"
