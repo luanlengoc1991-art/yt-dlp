@@ -583,6 +583,35 @@
   .pill.getapp, .pill.getapp:hover { color: var(--ink); }
   .logo svg, .update .ic svg { stroke: var(--ink); }
   [hidden] { display: none !important; }
+
+  /* ===== Studio Xóa Logo AI (Stroke-Mask + ROI ProPainter) ===== */
+  .modal-box.inp-modal { max-width: 1120px; padding: 0; overflow: hidden; background: #0d1012; border-color: rgba(47,234,116,.35); }
+  .inp-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); background: #121518; }
+  .inp-head b { font-size: 16px; display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .inp-gpu { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: rgba(47,234,116,.12); border: 1px solid rgba(47,234,116,.35); color: #8ff5b5; white-space: nowrap; }
+  .inp-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) 380px; min-height: 540px; max-height: 82vh; }
+  .inp-left { background: #050708; display: flex; flex-direction: column; border-right: 1px solid var(--line); min-height: 0; }
+  .inp-stage { position: relative; flex: 1; min-height: 360px; max-height: 64vh; display: grid; place-items: center; overflow: hidden; user-select: none; }
+  .inp-stage video { max-width: 100%; max-height: 62vh; width: auto; height: auto; display: block; pointer-events: none; }
+  .inp-overlay { position: absolute; pointer-events: auto; cursor: crosshair; touch-action: none; }
+  .inp-mask-img { position: absolute; pointer-events: none; object-fit: fill; opacity: .92; transition: opacity .15s; }
+  .inp-bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: #101316; border-top: 1px solid var(--line); flex-wrap: wrap; }
+  .inp-bar input[type="range"] { flex: 1; min-width: 110px; accent-color: #2fea74; cursor: pointer; }
+  .inp-time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 86px; text-align: center; }
+  .inp-right { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; background: #111315; }
+  .inp-tip { font-size: 12.5px; color: var(--muted); background: rgba(21,164,207,.08); border: 1px solid rgba(21,164,207,.28); padding: 9px 12px; border-radius: 12px; line-height: 1.45; }
+  .inp-boxes { display: grid; gap: 8px; max-height: 210px; overflow-y: auto; }
+  .inp-bitem { background: #181b1e; border: 1px solid var(--line-2); border-radius: 12px; padding: 9px 11px; font-size: 12.5px; display: grid; gap: 7px; }
+  .inp-bitem.active { border-color: #2fea74; box-shadow: 0 0 0 1px rgba(47,234,116,.3); }
+  .inp-brow { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .inp-brow input[type="number"] { width: 68px; height: 28px; padding: 0 7px; border-radius: 7px; border: 1px solid var(--line-2); background: #0c0e10; color: var(--text); font: inherit; font-size: 12px; }
+  .inp-ctrl-group { background: #171a1d; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; display: grid; gap: 8px; font-size: 13px; }
+  .inp-ctrl-group label { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; }
+  .inp-prev-box { background: #080a0c; border: 1px solid rgba(47,234,116,.35); border-radius: 12px; padding: 8px; display: grid; gap: 6px; }
+  .inp-prev-box video { width: 100%; max-height: 170px; border-radius: 8px; background: #000; }
+  .btn-ai-mini { height: 30px; padding: 0 10px; border-radius: 8px; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 4px; background: linear-gradient(135deg, rgba(21,164,207,.2), rgba(47,234,116,.22)); border: 1px solid rgba(47,234,116,.45); color: #9ff7be; }
+  .btn-ai-mini:hover { filter: brightness(1.15); border-color: #2fea74; color: #fff; }
+  @media (max-width: 860px) { .inp-grid { grid-template-columns: 1fr; max-height: 88vh; overflow-y: auto; } .inp-right { overflow: visible; } }
 </style>
 </head>
 <body>
@@ -797,6 +826,7 @@ const ICON = {
   retry: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
   save: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>',
   video: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="M17 10l5-3v10l-5-3"/></svg>',
+  wand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4V2"/><path d="M15 16v-2"/><path d="M8 9h2"/><path d="M20 9h2"/><path d="M17.8 11.8L19 13"/><path d="M15 9h.01"/><path d="M17.8 6.2L19 5"/><path d="M3 21l9-9"/><path d="M12.2 6.2L11 5"/></svg>',
 };
 
 async function api(path, body) {
@@ -1032,8 +1062,10 @@ function jobHtml(j) {
     if (j.eta != null) stats.push(`<span>còn ${fmtDur(j.eta)}</span>`);
   }
   if (j.playlist_count > 1 && j.playlist_index) stats.push(`<span>Mục ${j.playlist_index}/${j.playlist_count}</span>`);
-  const kind = j.mode === 'audio' ? (j.audio_format === 'best' ? 'AUDIO' : (j.audio_format || 'mp3').toUpperCase())
+  const kind = j.mode === 'inpaint' ? 'AI CLEAN'
+    : j.mode === 'audio' ? (j.audio_format === 'best' ? 'AUDIO' : (j.audio_format || 'mp3').toUpperCase())
     : (j.quality && j.quality !== 'best' ? label(+j.quality) : 'BEST');
+  const canInpaint = j.status === 'done' && j.mode !== 'audio' && !j.is_preview && j.file_paths?.length;
   const showCurr = j.current_title && j.current_title !== j.title;
   return `
     <div class="jt">${j.thumbnail ? `<img src="${esc(j.thumbnail)}" referrerpolicy="no-referrer" alt="" onerror="this.remove()">` : ''}<span class="kind">${esc(kind)}</span></div>
@@ -1048,6 +1080,7 @@ function jobHtml(j) {
         `<a class="btn btn-ghost btn-sm" href="/api/file?id=${encodeURIComponent(j.id)}&n=${i}" download title="${esc(n)}">${ICON.save} ${j.file_names.length > 1 ? esc(n) : 'Lưu về thiết bị'}</a>`).join('')}</div>` : ''}
     </div>
     <div class="ctrl">
+      ${canInpaint ? `<button class="btn-ai-mini" data-act="inpaint" title="Xóa logo / chữ ký in cứng bằng ProPainter AI">${ICON.wand} Xóa logo AI</button>` : ''}
       ${active(j) ? `<button class="icon-btn" data-act="cancel" title="Huỷ">${ICON.stop}</button>` : ''}
       ${['error', 'cancelled'].includes(j.status) ? `<button class="icon-btn" data-act="retry" title="Thử lại">${ICON.retry}</button>` : ''}
       ${j.folder && !state.config.remote ? `<button class="icon-btn" data-act="open" title="Mở trong thư mục">${ICON.folder}</button>` : ''}
@@ -1056,8 +1089,10 @@ function jobHtml(j) {
 
 const notified = new Set();
 async function refreshJobs() {
-  let list;
-  try { list = await api('/api/jobs'); } catch { return; }
+  let rawList;
+  try { rawList = await api('/api/jobs'); } catch { return; }
+  state.lastJobs = rawList;
+  const list = rawList.filter(j => !j.is_preview);
   const box = $('#jobs');
   $('#jobCount').textContent = list.length;
   const nActive = list.filter(active).length;
@@ -1085,6 +1120,11 @@ $('#jobs').onclick = async e => {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const id = b.closest('.job').dataset.id;
   try {
+    if (b.dataset.act === 'inpaint') {
+      const j = (state.lastJobs || []).find(x => x.id === id);
+      openInpaintStudio({ jobId: id, name: j?.file_names?.slice(-1)[0] || j?.title || 'Video' });
+      return;
+    }
     if (b.dataset.act === 'cancel') await api('/api/cancel', { id });
     if (b.dataset.act === 'retry') await api('/api/retry', { id });
     if (b.dataset.act === 'open') await api('/api/open', { id });
@@ -1139,7 +1179,9 @@ $('#tabs').onclick = e => { const b = e.target.closest('button'); if (b) { histo
 
 /* --- Hộp thoại --- */
 const modal = $('#modal'), modalBox = $('#modalBox');
+let _modalCleanup = null;
 function closeModal() {
+  if (_modalCleanup) { try { _modalCleanup(); } catch {} _modalCleanup = null; }
   modalBox.querySelectorAll('video,audio').forEach(m => { m.pause(); m.removeAttribute('src'); m.load(); });
   modal.hidden = true; modalBox.className = 'modal-box'; modalBox.innerHTML = '';
 }
@@ -1237,6 +1279,7 @@ function renderLibrary() {
         <div class="fmeta"><span>${fmtSize(f.size)}</span><span title="Thời điểm tải về">${fmtWhen(f.added)}</span></div>
         <div class="fpath" data-act="reveal" title="${esc(f.full_path)}">${LI.folderSm}<span>${esc(f.dir_path)}</span></div>
         <div class="factions">
+          ${f.kind === 'video' ? `<button class="btn-ai-mini" data-act="inpaint" title="Xóa logo / chữ ký in cứng bằng ProPainter AI">${ICON.wand} Xóa logo</button>` : ''}
           <a class="icon-btn" href="/api/library/download?path=${qp(f.path)}" download title="Lưu về thiết bị">${ICON.save}</a>
           <button class="icon-btn local-only" data-act="reveal" title="Mở trong thư mục">${ICON.folder}</button>
           <button class="icon-btn" data-act="rename" title="Đổi tên">${LI.rename}</button>
@@ -1255,14 +1298,359 @@ function openPlayer(f) {
     ? `<img class="cover" src="/api/library/thumb?path=${qp(f.path)}&v=${f.mtime}" alt="" onerror="this.remove()"><audio controls autoplay src="${src}"></audio>`
     : `<video controls autoplay playsinline src="${src}"></video>`;
   modalBox.innerHTML = `${media}<div class="cap"><b title="${esc(f.name)}">${esc(f.name)}</b>
+    ${f.kind === 'video' ? `<button class="btn-ai-mini" id="plInpaint">${ICON.wand} Xóa logo AI</button>` : ''}
     <a class="btn btn-ghost btn-sm" href="/api/library/download?path=${qp(f.path)}" download>${ICON.save} Lưu</a>
     <button class="btn btn-ghost btn-sm" id="plClose">Đóng</button></div>`;
   modal.hidden = false;
   $('#plClose').onclick = closeModal;
+  if ($('#plInpaint')) $('#plInpaint').onclick = () => { closeModal(); openInpaintStudio({ path: f.path, name: f.name }); };
   const el = modalBox.querySelector('video,audio');
   el.onerror = () => {
     const cap = modalBox.querySelector('.cap b');
     cap.textContent = `Trình duyệt không phát được định dạng ${f.ext.toUpperCase()}. Hãy lưu về máy và mở bằng trình phát video.`;
+  };
+}
+
+async function openInpaintStudio({ path = '', jobId = '', name = 'Video' }) {
+  const srcUrl = path ? `/api/inpaint/source?path=${qp(path)}` : `/api/inpaint/source?job_id=${qp(jobId)}`;
+  modalBox.className = 'modal-box inp-modal';
+  modalBox.innerHTML = `
+    <div class="inp-head">
+      <b title="${esc(name)}">${ICON.wand} <span>Xóa Logo / Watermark AI · ${esc(name)}</span></b>
+      <div style="display:flex;align-items:center;gap:8px">
+        <span class="inp-gpu" id="inpGpuBadge">Đang kiểm tra GPU…</span>
+        <button class="btn btn-ghost btn-sm" id="inpClose" type="button">Đóng</button>
+      </div>
+    </div>
+    <div class="inp-grid">
+      <div class="inp-left">
+        <div class="inp-stage" id="inpStage">
+          <video id="inpVid" playsinline preload="auto" src="${srcUrl}"></video>
+          <img class="inp-mask-img" id="inpMaskImg" alt="" hidden>
+          <canvas class="inp-overlay" id="inpCanvas"></canvas>
+        </div>
+        <div class="inp-bar">
+          <button class="btn btn-ghost btn-sm" id="inpPlay" type="button">▶ Phát</button>
+          <button class="btn btn-ghost btn-sm" id="inpStepBack" type="button" title="Lùi 0.5 giây">−0.5s</button>
+          <button class="btn btn-ghost btn-sm" id="inpStepFwd" type="button" title="Tiến 0.5 giây">+0.5s</button>
+          <input type="range" id="inpSeek" min="0" max="100" step="0.05" value="0">
+          <span class="inp-time" id="inpTime">0:00 / 0:00</span>
+        </div>
+      </div>
+      <div class="inp-right">
+        <div class="inp-tip">
+          <b>Cách dùng chuẩn sạch ~99%:</b> Tua tới giây có logo → <b>kéo chuột khoanh khung</b> bao quanh chữ ký trên video (có thể khoanh nhiều vùng). Chế độ <b>Tách sát nét chữ</b> giữ nguyên 100% nền sạch giữa các nét và dùng <b>ProPainter Optical Flow</b> khâu theo chuyển động thật.
+        </div>
+        <div class="inp-ctrl-group">
+          <div class="inp-brow">
+            <b style="font-size:13px">Chế độ tách Mask</b>
+            <select class="input" id="inpMode" style="height:32px;max-width:210px;font-size:12.5px;padding:0 26px 0 10px">
+              <option value="stroke" selected>Tách sát nét chữ (Sạch nhất)</option>
+              <option value="box">Xóa kín toàn bộ khung chọn</option>
+            </select>
+          </div>
+          <div id="inpSensWrap">
+            <label><span>Độ nhạy bắt nét chữ mờ</span><b id="inpSensVal">55%</b></label>
+            <input type="range" id="inpSens" min="20" max="90" step="5" value="55" style="width:100%;accent-color:#2fea74">
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <b style="font-size:13px">Vùng logo đã khoanh (<span id="inpBoxCount">0</span>)</b>
+          <button class="btn btn-ghost btn-sm" id="inpClearBoxes" type="button" style="height:28px;font-size:12px" hidden>Xoá hết vùng</button>
+        </div>
+        <div class="inp-boxes" id="inpBoxes">
+          <div class="empty" style="padding:16px 10px;font-size:12.5px">Hãy kéo chuột trên khung video bên trái để khoanh vùng chữ ký / logo cần xóa.</div>
+        </div>
+        <div class="inp-prev-box" id="inpPrevBox" hidden>
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#9ff7be">
+            <b id="inpPrevTitle">⚡ Kết quả xem thử 3 giây</b>
+            <button class="btn btn-ghost btn-sm" id="inpHidePrev" type="button" style="height:24px;padding:0 8px;font-size:11px">Ẩn</button>
+          </div>
+          <video id="inpPrevVid" controls loop playsinline></video>
+        </div>
+        <div style="margin-top:auto;display:grid;gap:8px">
+          <div style="display:flex;gap:8px">
+            <button class="btn btn-ghost btn-sm" id="inpBtnMask" type="button" style="flex:1;height:38px">👁 Xem Mask nét chữ</button>
+            <button class="btn btn-ghost btn-sm" id="inpBtnPrev3s" type="button" style="flex:1;height:38px" title="Chạy thử ProPainter 3 giây quanh vị trí hiện tại để kiểm tra độ sạch trước">⚡ Xem thử 3 giây</button>
+          </div>
+          <button class="btn btn-primary" id="inpBtnStart" type="button" style="height:46px;font-size:15px">
+            ${ICON.wand} <span>Xóa sạch toàn bộ video (ProPainter AI)</span>
+          </button>
+        </div>
+      </div>
+    </div>`;
+  modal.hidden = false;
+
+  const vid = $('#inpVid'), stage = $('#inpStage'), cvs = $('#inpCanvas'), ctx = cvs.getContext('2d');
+  const maskImg = $('#inpMaskImg'), seek = $('#inpSeek'), timeLbl = $('#inpTime');
+  const boxes = [];
+  let activeIdx = -1, drag = null, maskTimer = 0, alive = true, prevPoll = 0;
+
+  $('#inpClose').onclick = closeModal;
+
+  api('/api/inpaint/status').then(st => {
+    if (!alive) return;
+    const b = $('#inpGpuBadge');
+    if (!b) return;
+    const hw = st.device === 'cuda' ? `GPU: ${st.gpu_name}` : st.device === 'mps' ? 'Apple Silicon GPU' : 'CPU';
+    b.textContent = st.ready ? `✓ ProPainter sẵn sàng · ${hw}` : `⚡ ${hw} · Tự tải ProPainter (~245 MB) lần đầu`;
+  }).catch(() => {});
+
+  function syncBounds() {
+    if (!alive || !vid.videoWidth || !vid.videoHeight) return;
+    const sw = stage.clientWidth, sh = stage.clientHeight;
+    if (!sw || !sh) return;
+    const vr = vid.videoWidth / vid.videoHeight, sr = sw / sh;
+    let rw, rh;
+    if (vr > sr) { rw = sw; rh = sw / vr; } else { rh = sh; rw = sh * vr; }
+    const left = Math.round((sw - rw) / 2), top = Math.round((sh - rh) / 2);
+    rw = Math.round(rw); rh = Math.round(rh);
+    for (const el of [cvs, maskImg]) {
+      el.style.left = left + 'px'; el.style.top = top + 'px';
+      el.style.width = rw + 'px'; el.style.height = rh + 'px';
+    }
+    if (cvs.width !== rw || cvs.height !== rh) { cvs.width = rw; cvs.height = rh; }
+    drawBoxes();
+  }
+
+  const ro = new ResizeObserver(syncBounds);
+  ro.observe(stage);
+  _modalCleanup = () => { alive = false; ro.disconnect(); clearTimeout(maskTimer); clearInterval(prevPoll); };
+
+  function curMode() { return $('#inpMode').value; }
+  function curSens() { return (+$('#inpSens').value) / 100; }
+
+  function payloadBoxes() {
+    const m = curMode(), s = curSens();
+    return boxes.map(b => ({
+      x: +b.x.toFixed(4), y: +b.y.toFixed(4), w: +b.w.toFixed(4), h: +b.h.toFixed(4),
+      t_start: b.t_start === '' || b.t_start == null ? 0 : +b.t_start,
+      t_end: b.t_end === '' || b.t_end == null ? null : +b.t_end,
+      mode: m, sensitivity: s,
+    }));
+  }
+
+  function drawBoxes() {
+    if (!cvs.width || !cvs.height) return;
+    ctx.clearRect(0, 0, cvs.width, cvs.height);
+    boxes.forEach((b, i) => {
+      const x = b.x * cvs.width, y = b.y * cvs.height, w = b.w * cvs.width, h = b.h * cvs.height;
+      ctx.save();
+      ctx.strokeStyle = i === activeIdx ? '#2fea74' : '#15a4cf';
+      ctx.lineWidth = i === activeIdx ? 2.5 : 2;
+      ctx.fillStyle = i === activeIdx ? 'rgba(47,234,116,0.10)' : 'rgba(21,164,207,0.08)';
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+      ctx.fillStyle = i === activeIdx ? '#2fea74' : '#15a4cf';
+      ctx.fillRect(x, Math.max(0, y - 19), 54, 19);
+      ctx.fillStyle = '#000';
+      ctx.font = '700 11px "Space Grotesk", sans-serif';
+      ctx.fillText(`Vùng #${i + 1}`, x + 5, Math.max(13, y - 5));
+      ctx.restore();
+    });
+    if (drag) {
+      const x = Math.min(drag.x0, drag.x1), y = Math.min(drag.y0, drag.y1);
+      const w = Math.abs(drag.x1 - drag.x0), h = Math.abs(drag.y1 - drag.y0);
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = '#2fea74'; ctx.lineWidth = 2;
+      ctx.fillStyle = 'rgba(47,234,116,0.14)';
+      ctx.fillRect(x, y, w, h); ctx.strokeRect(x, y, w, h);
+      ctx.restore();
+    }
+  }
+
+  function renderBoxList() {
+    $('#inpBoxCount').textContent = boxes.length;
+    $('#inpClearBoxes').hidden = !boxes.length;
+    const wrap = $('#inpBoxes');
+    if (!boxes.length) {
+      maskImg.hidden = true;
+      wrap.innerHTML = `<div class="empty" style="padding:16px 10px;font-size:12.5px">Hãy kéo chuột trên khung video bên trái để khoanh vùng chữ ký / logo cần xóa.</div>`;
+      drawBoxes();
+      return;
+    }
+    wrap.innerHTML = boxes.map((b, i) => `
+      <div class="inp-bitem ${i === activeIdx ? 'active' : ''}" data-bidx="${i}">
+        <div class="inp-brow">
+          <b>Vùng #${i + 1} <small style="color:var(--muted);font-weight:400">(${Math.round(b.w * 100)}%×${Math.round(b.h * 100)}%)</small></b>
+          <button class="btn btn-ghost btn-sm" data-bdel="${i}" type="button" style="height:24px;padding:0 8px;font-size:11px;color:#ff8f9c">Xoá</button>
+        </div>
+        <div class="inp-brow" style="color:var(--muted)">
+          <span>Giây hiệu lực:</span>
+          <div style="display:flex;align-items:center;gap:4px">
+            <input type="number" min="0" step="0.5" placeholder="0" value="${b.t_start ?? ''}" data-bt0="${i}" title="Từ giây (trống = từ đầu)">
+            <span>→</span>
+            <input type="number" min="0" step="0.5" placeholder="Hết" value="${b.t_end ?? ''}" data-bt1="${i}" title="Đến giây (trống = hết video)">
+          </div>
+        </div>
+      </div>`).join('');
+    drawBoxes();
+  }
+
+  async function requestMaskPreview(silent = false) {
+    if (!boxes.length) { maskImg.hidden = true; return; }
+    const btn = $('#inpBtnMask');
+    if (!silent) { btn.disabled = true; btn.textContent = 'Đang tách nét…'; }
+    try {
+      vid.pause(); $('#inpPlay').textContent = '▶ Phát';
+      const r = await api('/api/inpaint/mask-preview', {
+        path, job_id: jobId, timestamp: vid.currentTime || 0, boxes: payloadBoxes(),
+      });
+      if (!alive) return;
+      if (r.mask_data_url) {
+        maskImg.src = r.mask_data_url;
+        maskImg.hidden = false;
+        if (!silent) toast(r.masked_pixels ? `Đã tách chuẩn ${r.masked_pixels.toLocaleString('vi-VN')} điểm ảnh nét chữ` : 'Khung hình hiện tại không có nét chữ nổi bật trong vùng chọn');
+      }
+    } catch (err) {
+      if (!silent) toast(err.message);
+    } finally {
+      if (alive && btn) { btn.disabled = false; btn.textContent = '👁 Xem Mask nét chữ'; }
+    }
+  }
+
+  function scheduleMaskPreview() {
+    clearTimeout(maskTimer);
+    if (!boxes.length) { maskImg.hidden = true; return; }
+    maskTimer = setTimeout(() => requestMaskPreview(true), 260);
+  }
+
+  function relPos(ev) {
+    const r = cvs.getBoundingClientRect();
+    const cx = (ev.touches ? ev.touches[0].clientX : ev.clientX) - r.left;
+    const cy = (ev.touches ? ev.touches[0].clientY : ev.clientY) - r.top;
+    return { x: Math.max(0, Math.min(cvs.width, cx)), y: Math.max(0, Math.min(cvs.height, cy)) };
+  }
+
+  cvs.onpointerdown = e => {
+    if (!cvs.width || !cvs.height) return;
+    vid.pause(); $('#inpPlay').textContent = '▶ Phát';
+    maskImg.hidden = true;
+    cvs.setPointerCapture(e.pointerId);
+    const p = relPos(e);
+    drag = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+    drawBoxes();
+  };
+  cvs.onpointermove = e => {
+    if (!drag) return;
+    const p = relPos(e);
+    drag.x1 = p.x; drag.y1 = p.y;
+    drawBoxes();
+  };
+  cvs.onpointerup = () => {
+    if (!drag) return;
+    const x0 = Math.min(drag.x0, drag.x1), y0 = Math.min(drag.y0, drag.y1);
+    const w = Math.abs(drag.x1 - drag.x0), h = Math.abs(drag.y1 - drag.y0);
+    drag = null;
+    if (w >= 10 && h >= 10 && cvs.width && cvs.height) {
+      boxes.push({ x: x0 / cvs.width, y: y0 / cvs.height, w: w / cvs.width, h: h / cvs.height, t_start: '', t_end: '' });
+      activeIdx = boxes.length - 1;
+      renderBoxList();
+      scheduleMaskPreview();
+    } else {
+      drawBoxes();
+    }
+  };
+
+  $('#inpBoxes').onclick = e => {
+    const del = e.target.closest('[data-bdel]');
+    if (del) {
+      boxes.splice(+del.dataset.bdel, 1);
+      activeIdx = boxes.length - 1;
+      renderBoxList();
+      scheduleMaskPreview();
+      return;
+    }
+    const item = e.target.closest('[data-bidx]');
+    if (item) { activeIdx = +item.dataset.bidx; renderBoxList(); }
+  };
+  $('#inpBoxes').oninput = e => {
+    const t0 = e.target.dataset.bt0, t1 = e.target.dataset.bt1;
+    if (t0 !== undefined) boxes[+t0].t_start = e.target.value;
+    if (t1 !== undefined) boxes[+t1].t_end = e.target.value;
+  };
+  $('#inpClearBoxes').onclick = () => { boxes.length = 0; activeIdx = -1; renderBoxList(); };
+  $('#inpMode').onchange = () => { $('#inpSensWrap').hidden = curMode() === 'box'; scheduleMaskPreview(); };
+  $('#inpSens').oninput = e => { $('#inpSensVal').textContent = e.target.value + '%'; scheduleMaskPreview(); };
+  $('#inpBtnMask').onclick = () => requestMaskPreview(false);
+
+  vid.onloadedmetadata = () => {
+    seek.max = vid.duration || 100;
+    const initT = Math.min(4.0, (vid.duration || 0) * 0.2);
+    if (initT > 0.2) vid.currentTime = initT;
+    syncBounds();
+    updateTimeUi();
+  };
+  function updateTimeUi() {
+    seek.value = vid.currentTime || 0;
+    timeLbl.textContent = `${fmtDur(vid.currentTime || 0)} / ${fmtDur(vid.duration || 0)}`;
+  }
+  vid.ontimeupdate = updateTimeUi;
+  vid.onplay = () => { maskImg.hidden = true; $('#inpPlay').textContent = '⏸ Dừng'; };
+  vid.onpause = () => { $('#inpPlay').textContent = '▶ Phát'; };
+  $('#inpPlay').onclick = () => { vid.paused ? vid.play() : vid.pause(); };
+  $('#inpStepBack').onclick = () => { vid.pause(); maskImg.hidden = true; vid.currentTime = Math.max(0, (vid.currentTime || 0) - 0.5); scheduleMaskPreview(); };
+  $('#inpStepFwd').onclick = () => { vid.pause(); maskImg.hidden = true; vid.currentTime = Math.min(vid.duration || 0, (vid.currentTime || 0) + 0.5); scheduleMaskPreview(); };
+  seek.oninput = () => { vid.pause(); maskImg.hidden = true; vid.currentTime = +seek.value; };
+  seek.onchange = () => scheduleMaskPreview();
+  $('#inpHidePrev').onclick = () => { $('#inpPrevVid').pause(); $('#inpPrevBox').hidden = true; };
+
+  $('#inpBtnPrev3s').onclick = async () => {
+    if (!boxes.length) { toast('Hãy kéo chuột khoanh vùng logo cần xóa trước'); return; }
+    const btn = $('#inpBtnPrev3s');
+    btn.disabled = true; btn.textContent = '⏳ Đang khâu 3s…';
+    clearInterval(prevPoll);
+    try {
+      const startSec = Math.max(0, (vid.currentTime || 0) - 0.5);
+      const job = await api('/api/inpaint/start', {
+        path, job_id: jobId, boxes: payloadBoxes(), preview_start: +startSec.toFixed(2), preview_duration: 3.0,
+      });
+      prevPoll = setInterval(async () => {
+        if (!alive) { clearInterval(prevPoll); return; }
+        try {
+          const all = await api('/api/jobs');
+          const cur = all.find(x => x.id === job.id);
+          if (!cur) return;
+          if (cur.status === 'processing') {
+            btn.textContent = `⏳ ${Math.round(cur.percent || 0)}%`;
+          } else if (cur.status === 'done' && cur.preview_file) {
+            clearInterval(prevPoll);
+            btn.disabled = false; btn.textContent = '⚡ Xem thử 3 giây';
+            $('#inpPrevBox').hidden = false;
+            $('#inpPrevTitle').textContent = `⚡ Xem thử 3 giây (${fmtDur(startSec)} → ${fmtDur(startSec + 3)})`;
+            const pv = $('#inpPrevVid');
+            pv.src = `/api/inpaint/preview-video?file=${qp(cur.preview_file)}&t=${Date.now()}`;
+            pv.play().catch(() => {});
+            toast('✓ Đã xong bản xem thử 3 giây bằng ProPainter AI');
+          } else if (cur.status === 'error' || cur.status === 'cancelled') {
+            clearInterval(prevPoll);
+            btn.disabled = false; btn.textContent = '⚡ Xem thử 3 giây';
+            toast(cur.error || 'Đã huỷ xem thử');
+          }
+        } catch {}
+      }, 900);
+    } catch (err) {
+      btn.disabled = false; btn.textContent = '⚡ Xem thử 3 giây';
+      toast(err.message);
+    }
+  };
+
+  $('#inpBtnStart').onclick = async () => {
+    if (!boxes.length) { toast('Hãy kéo chuột khoanh vùng logo cần xóa trước'); return; }
+    const btn = $('#inpBtnStart');
+    btn.disabled = true;
+    try {
+      await api('/api/inpaint/start', { path, job_id: jobId, boxes: payloadBoxes() });
+      closeModal();
+      showView('download');
+      refreshJobs();
+      toast('✨ Đã bắt đầu xóa logo bằng ProPainter AI — xem tiến độ ở Danh sách tải');
+      setTimeout(() => $('#jobs').scrollIntoView({ behavior: 'smooth', block: 'start' }), 100);
+    } catch (err) {
+      btn.disabled = false;
+      toast(err.message);
+    }
   };
 }
 
@@ -1276,6 +1664,7 @@ $('#libGrid').onclick = async e => {
   const act = e.target.closest('[data-act]')?.dataset.act;
   try {
     if (act === 'play') openPlayer(f);
+    if (act === 'inpaint') openInpaintStudio({ path: f.path, name: f.name });
     if (act === 'reveal') await api('/api/library/reveal', { path: f.path });
     if (act === 'rename') {
       const name = await dialog({ title: 'Đổi tên file', input: f.name, ok: 'Đổi tên' });
@@ -1544,9 +1933,10 @@ if ($('#btnCheckUpdate')) $('#btnCheckUpdate').onclick = triggerManualUpdate;
     paintTools();
   } catch {}
   refreshJobs();
-  setInterval(refreshJobs, 700);
+  setInterval(() => { if (!document.hidden) refreshJobs(); }, 700);
   new EventSource('/api/alive');
-  pollUpdate(); setInterval(pollUpdate, 4000);
+  pollUpdate(); setInterval(() => { if (!document.hidden) pollUpdate(); }, 4000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshJobs(); pollUpdate(); } });
   if (views[location.hash.slice(1)]) showView(location.hash.slice(1));
   if (innerWidth < 640) urlEl.placeholder = 'Dán link video, playlist…';
   urlEl.focus();

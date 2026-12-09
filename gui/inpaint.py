@@ -1,0 +1,528 @@
+"""Quản lý AI Engine (Stroke-Mask + ROI ProPainter) xóa logo/watermark cho yt-dlp Studio.
+
+Module này chỉ dùng thư viện chuẩn của Python để gói gọn trong bản đóng gói .exe / .app nhẹ,
+và điều phối tiến trình worker GPU (gui/propainter_worker.py).
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.request
+import uuid
+import zipfile
+from pathlib import Path
+
+import manager
+
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+if sys.platform == 'darwin':
+    APP_DATA_DIR = Path.home() / 'Library' / 'Application Support' / 'yt-dlp-studio'
+else:
+    APP_DATA_DIR = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'yt-dlp-studio'
+
+AI_DIR = APP_DATA_DIR / 'ai-inpaint'
+CACHE_DIR = APP_DATA_DIR / 'cache' / 'inpaint'
+
+PROPAINTER_ZIP_URL = 'https://github.com/sczhou/ProPainter/archive/refs/heads/main.zip'
+WEIGHTS_BASE_URL = 'https://github.com/sczhou/ProPainter/releases/download/v0.1.0'
+WEIGHT_FILES = (
+    ('raft-things.pth', 21_000_000),
+    ('recurrent_flow_completion.pth', 76_000_000),
+    ('ProPainter.pth', 150_000_000),
+)
+REQUIRED_PKGS = ('torch', 'torchvision', 'einops', 'scipy', 'PIL', 'numpy')
+
+_install_lock = threading.Lock()
+_engine_state = {
+    'installing': False,
+    'progress': 0,
+    'stage': '',
+    'error': None,
+}
+_runtime_cache: dict = {'checked_at': 0.0, 'info': None}
+
+
+def worker_script_path() -> Path:
+    if getattr(sys, 'frozen', False):
+        base = Path(sys._MEIPASS) / 'gui'
+    else:
+        base = Path(__file__).resolve().parent
+    return base / 'propainter_worker.py'
+
+
+def invalidate_runtime_cache():
+    _runtime_cache['checked_at'] = 0.0
+    _runtime_cache['info'] = None
+
+
+def resolve_video_target(download_root: str | Path, rel_path: str) -> Path | None:
+    target = manager.resolve_in(str(download_root), rel_path)
+    if not target or not target.is_file():
+        return None
+    if target.suffix.lower() not in manager.VIDEO_EXTS:
+        return None
+    return target
+
+
+def build_output_path(video_path: str | Path) -> Path:
+    src = Path(video_path)
+    base_stem = src.stem
+    if base_stem.endswith(' [clean]'):
+        base_stem = base_stem[:-8]
+    cand = src.with_name(f'{base_stem} [clean].mp4')
+    if not cand.exists():
+        return cand
+    n = 2
+    while True:
+        cand = src.with_name(f'{base_stem} [clean {n}].mp4')
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+def _venv_site_packages(py_exe: Path) -> list[Path]:
+    if os.name == 'nt':
+        root = py_exe.parent.parent
+        return [root / 'Lib' / 'site-packages']
+    root = py_exe.parent.parent / 'lib'
+    return list(root.glob('python*/site-packages')) if root.is_dir() else []
+
+
+def _quick_has_ai_packages(py_exe: Path) -> bool:
+    if not py_exe.is_file():
+        return False
+    sites = _venv_site_packages(py_exe)
+    if not sites:
+        return False
+    for pkg in REQUIRED_PKGS:
+        found = any((sp / pkg).exists() or any(sp.glob(f'{pkg}*.dist-info')) for sp in sites)
+        if not found:
+            return False
+    return True
+
+
+def _detect_gpu_label() -> tuple[str, str]:
+    if sys.platform == 'darwin' and platform.machine().lower() in ('arm64', 'aarch64'):
+        return 'mps', 'Apple Silicon GPU (MPS)'
+    nvsmi = shutil.which('nvidia-smi')
+    if nvsmi:
+        with contextlib.suppress(Exception):
+            r = subprocess.run(
+                [nvsmi, '--query-gpu=name', '--format=csv,noheader'],
+                capture_output=True, text=True, timeout=3, creationflags=NO_WINDOW,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                return 'cuda', r.stdout.strip().splitlines()[0].strip()
+    return 'cpu', 'CPU'
+
+
+def _candidate_pythons(ai_dir: Path) -> list[Path]:
+    cands: list[Path] = []
+    env_py = os.environ.get('YTDLP_STUDIO_AI_PYTHON')
+    if env_py:
+        cands.append(Path(env_py))
+    if os.name == 'nt':
+        cands.append(ai_dir / 'venv' / 'Scripts' / 'python.exe')
+        # Chỉ tái dùng môi trường AI sẵn có trên máy khi dùng thư mục AI_DIR mặc định của ứng dụng
+        if ai_dir == AI_DIR:
+            for root in (
+                Path(r'D:\CLAUDE CURSO LUAN\ComfyUI\venv\Scripts\python.exe'),
+                Path(r'C:\CLAUDE CURSO LUAN\ComfyUI\venv\Scripts\python.exe'),
+                Path.home() / 'ComfyUI' / 'venv' / 'Scripts' / 'python.exe',
+            ):
+                cands.append(root)
+    else:
+        cands.append(ai_dir / 'venv' / 'bin' / 'python3')
+        cands.append(ai_dir / 'venv' / 'bin' / 'python')
+        if ai_dir == AI_DIR:
+            cands.append(Path.home() / 'ComfyUI' / 'venv' / 'bin' / 'python3')
+    if not getattr(sys, 'frozen', False) and ai_dir == AI_DIR:
+        cands.append(Path(sys.executable))
+    return cands
+
+
+def discover_ai_python(ai_dir: Path | None = None) -> dict | None:
+    target_dir = ai_dir or AI_DIR
+    now = time.monotonic()
+    if target_dir == AI_DIR and _runtime_cache['info'] is not None and (now - _runtime_cache['checked_at'] < 30.0):
+        return _runtime_cache['info']
+
+    dev, gpu_name = _detect_gpu_label()
+    found_info = None
+    for cand in _candidate_pythons(target_dir):
+        if _quick_has_ai_packages(cand):
+            found_info = {
+                'python': str(cand),
+                'device': dev,
+                'gpu_name': gpu_name,
+            }
+            break
+
+    if target_dir == AI_DIR:
+        _runtime_cache['checked_at'] = now
+        _runtime_cache['info'] = found_info
+    return found_info
+
+
+def propainter_paths(ai_dir: Path | None = None) -> tuple[Path, Path]:
+    base = ai_dir or AI_DIR
+    return base / 'ProPainter', base / 'weights'
+
+
+def weights_ready(ai_dir: Path | None = None) -> bool:
+    p_dir, w_dir = propainter_paths(ai_dir)
+    if not (p_dir / 'model' / 'propainter.py').is_file():
+        return False
+    return all((w_dir / name).is_file() and (w_dir / name).stat().st_size > 1_000_000 for name, _ in WEIGHT_FILES)
+
+
+def get_engine_status() -> dict:
+    rt = discover_ai_python(AI_DIR)
+    w_ok = weights_ready(AI_DIR)
+    dev, gpu_name = (rt['device'], rt['gpu_name']) if rt else _detect_gpu_label()
+    return {
+        'ready': bool(rt and w_ok),
+        'python_ready': bool(rt),
+        'weights_ready': w_ok,
+        'device': dev,
+        'gpu_name': gpu_name,
+        'installing': _engine_state['installing'],
+        'progress': _engine_state['progress'],
+        'stage': _engine_state['stage'],
+        'error': _engine_state['error'],
+    }
+
+
+def _download_with_progress(url: str, dst: Path, on_bytes=None):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + '.part')
+    req = urllib.request.Request(url, headers={'User-Agent': 'yt-dlp-studio-inpaint/1.0'})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, 'wb') as out:
+        total = int(resp.headers.get('Content-Length') or 0)
+        done = 0
+        while chunk := resp.read(1 << 16):
+            out.write(chunk)
+            done += len(chunk)
+            if on_bytes:
+                on_bytes(done, total)
+    os.replace(tmp, dst)
+
+
+def _ensure_uv_binary(ai_dir: Path) -> str:
+    existing = shutil.which('uv')
+    if existing:
+        return existing
+    bin_dir = ai_dir / 'bin'
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == 'nt':
+        uv_exe = bin_dir / 'uv.exe'
+        if uv_exe.is_file():
+            return str(uv_exe)
+        zpath = bin_dir / 'uv.zip'
+        _download_with_progress(
+            'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip',
+            zpath,
+        )
+        with zipfile.ZipFile(zpath) as zf:
+            for member in zf.namelist():
+                if member.endswith('uv.exe'):
+                    uv_exe.write_bytes(zf.read(member))
+                    break
+        zpath.unlink(missing_ok=True)
+        return str(uv_exe)
+
+    uv_exe = bin_dir / 'uv'
+    if uv_exe.is_file():
+        return str(uv_exe)
+    arch = 'aarch64-apple-darwin' if platform.machine().lower() in ('arm64', 'aarch64') else 'x86_64-apple-darwin'
+    tpath = bin_dir / 'uv.tar.gz'
+    _download_with_progress(f'https://github.com/astral-sh/uv/releases/latest/download/uv-{arch}.tar.gz', tpath)
+    with tarfile.open(tpath, 'r:gz') as tf:
+        for m in tf.getmembers():
+            if m.name.endswith('/uv') or m.name == 'uv':
+                fobj = tf.extractfile(m)
+                if fobj:
+                    uv_exe.write_bytes(fobj.read())
+                    os.chmod(uv_exe, 0o755)
+                    break
+    tpath.unlink(missing_ok=True)
+    return str(uv_exe)
+
+
+def _patch_propainter_no_cv2(p_dir: Path):
+    """Gỡ import cứng frame_utils (cv2) trong RAFT/utils/__init__.py để chạy thuần PyTorch + SciPy + PIL."""
+    raft_init = p_dir / 'RAFT' / 'utils' / '__init__.py'
+    if raft_init.is_file():
+        raft_init.write_text(
+            'from .flow_viz import flow_to_image\n'
+            'try:\n'
+            '    from .frame_utils import writeFlow\n'
+            'except Exception:\n'
+            '    writeFlow = None\n',
+            encoding='utf-8',
+        )
+
+
+def ensure_ai_engine(progress_cb=None) -> dict:
+    """Đảm bảo cả Python AI runtime lẫn bộ trọng số ProPainter đã sẵn sàng."""
+    def _report(stage: str, pct: float):
+        _engine_state.update(installing=True, stage=stage, progress=round(pct, 1), error=None)
+        if progress_cb:
+            progress_cb(stage, pct)
+
+    with _install_lock:
+        try:
+            AI_DIR.mkdir(parents=True, exist_ok=True)
+            rt = discover_ai_python(AI_DIR)
+            if not rt:
+                _report('Đang khởi tạo môi trường AI Python (lần đầu sử dụng)…', 5)
+                uv_bin = _ensure_uv_binary(AI_DIR)
+                venv_dir = AI_DIR / 'venv'
+                subprocess.run(
+                    [uv_bin, 'venv', '--python', '3.12', str(venv_dir)],
+                    check=True, capture_output=True, creationflags=NO_WINDOW,
+                )
+                py_exe = venv_dir / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python3')
+                dev, _ = _detect_gpu_label()
+                _report('Đang tải thư viện PyTorch GPU cho AI Engine…', 15)
+                torch_cmd = [uv_bin, 'pip', 'install', '--python', str(py_exe), 'torch', 'torchvision']
+                if os.name == 'nt' and dev == 'cuda':
+                    torch_cmd += ['--index-url', 'https://download.pytorch.org/whl/cu128']
+                subprocess.run(torch_cmd, check=True, capture_output=True, creationflags=NO_WINDOW)
+                _report('Đang cài đặt thư viện xử lý hình thái học (SciPy, Einops, Pillow)…', 40)
+                subprocess.run(
+                    [uv_bin, 'pip', 'install', '--python', str(py_exe), 'einops', 'scipy', 'numpy', 'pillow'],
+                    check=True, capture_output=True, creationflags=NO_WINDOW,
+                )
+                invalidate_runtime_cache()
+                rt = discover_ai_python(AI_DIR)
+                if not rt:
+                    raise RuntimeError('Không khởi tạo được môi trường AI Python')
+
+            p_dir, w_dir = propainter_paths(AI_DIR)
+            if not (p_dir / 'model' / 'propainter.py').is_file():
+                _report('Đang tải mã nguồn mô hình ProPainter…', 48)
+                zpath = AI_DIR / 'propainter-src.zip'
+                _download_with_progress(PROPAINTER_ZIP_URL, zpath)
+                stage = AI_DIR / 'propainter-stage'
+                shutil.rmtree(stage, ignore_errors=True)
+                with zipfile.ZipFile(zpath) as zf:
+                    zf.extractall(stage)
+                zpath.unlink(missing_ok=True)
+                inner = next(stage.glob('ProPainter*'), None)
+                if not inner:
+                    raise RuntimeError('Gói mã nguồn ProPainter không hợp lệ')
+                shutil.rmtree(p_dir, ignore_errors=True)
+                shutil.move(str(inner), str(p_dir))
+                shutil.rmtree(stage, ignore_errors=True)
+            _patch_propainter_no_cv2(p_dir)
+
+            w_dir.mkdir(parents=True, exist_ok=True)
+            total_w = sum(sz for _, sz in WEIGHT_FILES)
+            done_prev = 0
+            for name, approx_sz in WEIGHT_FILES:
+                target_w = w_dir / name
+                if target_w.is_file() and target_w.stat().st_size > 1_000_000:
+                    done_prev += approx_sz
+                    continue
+
+                last_pct = [-1.0]
+
+                def _on_b(done: int, total: int, _prev=done_prev, _nm=name, _lp=last_pct):
+                    frac = min(1.0, (_prev + done) / max(1, total_w))
+                    pct_now = 52 + 46 * frac
+                    if pct_now - _lp[0] >= 0.5:
+                        _lp[0] = pct_now
+                        _report(f'Đang tải model AI {_nm} ({done // (1024 * 1024)} MB)…', pct_now)
+
+                _download_with_progress(f'{WEIGHTS_BASE_URL}/{name}', target_w, on_bytes=_on_b)
+                done_prev += approx_sz
+
+            _engine_state.update(installing=False, progress=100, stage='Sẵn sàng', error=None)
+            return rt
+        except Exception as e:
+            _engine_state.update(installing=False, error=str(e)[:400])
+            raise
+
+
+# ---------------------------------------------------------------- Frame & Mask Preview (có Cache)
+def extract_frame_cached(video_path: Path, timestamp: float) -> Path:
+    ffmpeg_bin = shutil.which('ffmpeg')
+    if not ffmpeg_bin:
+        raise RuntimeError('Chưa có ffmpeg để trích khung hình')
+    st = video_path.stat()
+    t_val = max(0.0, round(float(timestamp or 0.0), 2))
+    key = hashlib.sha1(f'{video_path}|{st.st_size}|{st.st_mtime}|{t_val:.2f}'.encode()).hexdigest()
+    out = CACHE_DIR / 'frames' / f'{key}.png'
+    if out.is_file() and out.stat().st_size > 0:
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix('.part.png')
+    cmd = [
+        ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+        '-ss', f'{t_val:.2f}', '-i', str(video_path),
+        '-frames:v', '1', '-y', str(tmp),
+    ]
+    subprocess.run(cmd, timeout=25, check=False, capture_output=True, creationflags=NO_WINDOW)
+    if (not tmp.is_file() or tmp.stat().st_size == 0) and t_val > 0:
+        cmd_zero = [
+            ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+            '-i', str(video_path), '-frames:v', '1', '-y', str(tmp),
+        ]
+        subprocess.run(cmd_zero, timeout=25, check=False, capture_output=True, creationflags=NO_WINDOW)
+    if not tmp.is_file() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError('Không trích xuất được khung hình xem trước')
+    os.replace(tmp, out)
+    return out
+
+
+def generate_mask_preview(video_path: Path, timestamp: float, boxes: list[dict]) -> dict:
+    if not boxes:
+        return {'mask_data_url': '', 'masked_pixels': 0}
+    rt = discover_ai_python(AI_DIR)
+    if not rt:
+        rt = ensure_ai_engine()
+    frame_png = extract_frame_cached(video_path, timestamp)
+    boxes_norm = json.dumps(boxes, sort_keys=True)
+    cache_key = hashlib.sha1(f'{frame_png}|{timestamp:.2f}|{boxes_norm}'.encode()).hexdigest()
+    cache_json = CACHE_DIR / 'masks' / f'{cache_key}.json'
+    if cache_json.is_file():
+        with contextlib.suppress(Exception):
+            return json.loads(cache_json.read_text(encoding='utf-8'))
+
+    cache_json.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        spec_file = Path(tmp) / 'spec.json'
+        out_file = Path(tmp) / 'out.json'
+        spec_file.write_text(json.dumps({
+            'frame_path': str(frame_png),
+            'video_path': str(video_path),
+            'ffmpeg': shutil.which('ffmpeg') or 'ffmpeg',
+            'timestamp': float(timestamp or 0.0),
+            'boxes': boxes,
+            'out_json': str(out_file),
+        }, ensure_ascii=False), encoding='utf-8')
+        cmd = [rt['python'], str(worker_script_path()), '--mode', 'preview-mask', '--spec', str(spec_file)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
+        if r.returncode != 0 or not out_file.is_file():
+            err = (r.stderr or r.stdout or 'Lỗi tạo Mask preview').strip()
+            raise RuntimeError(err[-400:])
+        data = json.loads(out_file.read_text(encoding='utf-8'))
+        with contextlib.suppress(OSError):
+            cache_json.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+        return data
+
+
+# ---------------------------------------------------------------- Chạy Job Xóa Logo AI
+def run_inpaint_job(
+    job: dict,
+    video_path: Path,
+    boxes: list[dict],
+    update_job_fn,
+    preview_start: float | None = None,
+    preview_duration: float | None = None,
+):
+    """Chạy tiến trình xóa logo ProPainter, cập nhật tiến độ trực tiếp vào hệ thống job của Studio."""
+    proc = None
+    try:
+        update_job_fn(job, status='processing', percent=1, stage='Đang kiểm tra AI Engine (ProPainter)…')
+        rt = ensure_ai_engine(
+            progress_cb=lambda stg, pct: update_job_fn(job, status='processing', stage=stg, percent=min(20, pct * 0.2)),
+        )
+        p_dir, w_dir = propainter_paths(AI_DIR)
+        is_preview = bool(preview_duration and preview_duration > 0)
+        if is_preview:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            out_path = CACHE_DIR / 'previews' / f'preview_{job["id"]}.mp4'
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            out_path = build_output_path(video_path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / 'run_spec.json'
+            spec_path.write_text(json.dumps({
+                'video_path': str(video_path),
+                'output_path': str(out_path),
+                'boxes': boxes,
+                'propainter_dir': str(p_dir),
+                'weights_dir': str(w_dir),
+                'ffmpeg': shutil.which('ffmpeg') or 'ffmpeg',
+                'ffprobe': shutil.which('ffprobe') or 'ffprobe',
+                'start_sec': preview_start if is_preview else None,
+                'duration_sec': preview_duration if is_preview else None,
+                'device': 'auto',
+                'fp16': True,
+            }, ensure_ascii=False), encoding='utf-8')
+
+            cmd = [rt['python'], str(worker_script_path()), '--mode', 'run-video', '--spec', str(spec_path)]
+            env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace', env=env, creationflags=NO_WINDOW,
+            )
+            tail_lines: list[str] = []
+            result_meta = None
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if job.get('cancel'):
+                    proc.terminate()
+                    update_job_fn(job, status='cancelled', stage=None)
+                    return
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith('STUDIO_PROGRESS:'):
+                    with contextlib.suppress(ValueError):
+                        ev = json.loads(line.removeprefix('STUDIO_PROGRESS:'))
+                        fields = {'status': 'processing'}
+                        if ev.get('stage'):
+                            fields['stage'] = ev['stage']
+                        if ev.get('percent') is not None:
+                            fields['percent'] = ev['percent']
+                        if ev.get('result'):
+                            result_meta = ev['result']
+                        update_job_fn(job, **fields)
+                else:
+                    tail_lines.append(line)
+                    if len(tail_lines) > 25:
+                        tail_lines.pop(0)
+            proc.wait()
+
+        if job.get('cancel'):
+            update_job_fn(job, status='cancelled', stage=None)
+            return
+        if proc.returncode != 0 or not out_path.is_file():
+            err_msg = '\n'.join(tail_lines[-6:]) or 'ProPainter kết thúc với lỗi không xác định'
+            update_job_fn(job, status='error', error=err_msg[:500], stage=None)
+            return
+
+        done_fields = {
+            'status': 'done',
+            'percent': 100,
+            'stage': None,
+            'filepath': str(out_path),
+            'inpaint_result': result_meta,
+            'is_preview': is_preview,
+        }
+        if not is_preview:
+            job.setdefault('_files', {})[uuid.uuid4().hex[:8]] = str(out_path)
+        else:
+            done_fields['preview_file'] = out_path.name
+        update_job_fn(job, **done_fields)
+    except Exception as e:
+        if proc and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+        update_job_fn(job, status='cancelled' if job.get('cancel') else 'error', error=str(e)[:500], stage=None)

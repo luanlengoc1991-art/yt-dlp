@@ -51,6 +51,7 @@ import yt_dlp  # noqa: E402
 from yt_dlp.utils import DownloadCancelled  # noqa: E402
 from yt_dlp.version import __version__ as YTDLP_VERSION  # noqa: E402
 
+import inpaint  # noqa: E402
 import manager  # noqa: E402
 from studio_version import FALLBACK_UPDATE_URL, STUDIO_VERSION, UPDATE_URL  # noqa: E402
 
@@ -687,6 +688,37 @@ def start_job(url, options, preview=None):
     return job
 
 
+def start_inpaint_job(video_path: Path, boxes: list[dict], preview_start=None, preview_duration=None):
+    is_prev = bool(preview_duration and preview_duration > 0)
+    prefix = '⚡ Xem thử xóa logo (3s): ' if is_prev else '✨ Xóa logo AI: '
+    job = {
+        'id': uuid.uuid4().hex[:10],
+        'url': str(video_path),
+        'source_file': str(video_path),
+        'title': prefix + video_path.name,
+        'thumbnail': None,
+        'mode': 'inpaint',
+        'quality': 'AI',
+        'status': 'processing',
+        'stage': 'Đang khởi động ProPainter AI…',
+        'percent': 1,
+        'cancel': False,
+        'folder': None if is_prev else str(video_path.parent),
+        'is_preview': is_prev,
+        'created': time.time(),
+        'updated': time.time(),
+        'options': {'boxes': boxes},
+    }
+    with jobs_lock:
+        jobs[job['id']] = job
+    threading.Thread(
+        target=inpaint.run_inpaint_job,
+        args=(job, video_path, boxes, update_job, preview_start, preview_duration),
+        daemon=True,
+    ).start()
+    return job
+
+
 def public_job(job):
     data = {k: v for k, v in job.items() if k != 'cancel' and not k.startswith('_')}
     paths = list((job.get('_files') or {}).values())
@@ -804,6 +836,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             status = 206
+        is_cached_img = content_type in ('image/jpeg', 'image/png')
+        etag = None
+        if is_cached_img:
+            st = os.stat(fp)
+            etag = f'"{size:x}-{int(st.st_mtime_ns):x}"'
+            if status == 200 and self.headers.get('If-None-Match') == etag:
+                self.send_response(304)
+                self.send_header('ETag', etag)
+                self.send_header('Cache-Control', 'private, max-age=3600')
+                self.end_headers()
+                return
         self.send_response(status)
         if attachment:
             self.send_header('Content-Type', 'application/octet-stream')
@@ -815,7 +858,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(end - start + 1))
         if status == 206:
             self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
-        self.send_header('Cache-Control', 'private, max-age=3600' if content_type == 'image/jpeg' else 'no-store')
+        if etag:
+            self.send_header('ETag', etag)
+        self.send_header('Cache-Control', 'private, max-age=3600' if is_cached_img else 'no-store')
         self.end_headers()
         if self.command == 'HEAD':
             return
@@ -836,6 +881,20 @@ class Handler(BaseHTTPRequestHandler):
         rel = (urllib.parse.parse_qs(query).get('path') or [''])[0]
         target = manager.resolve_in(download_folder(), rel)
         return target if target and target.is_file() else None
+
+    def resolve_inpaint_source(self, rel_path='', job_id=''):
+        if rel_path:
+            target = inpaint.resolve_video_target(download_folder(), rel_path)
+            if target:
+                return target
+        if job_id:
+            with jobs_lock:
+                job = jobs.get(job_id)
+                files = list((job or {}).get('_files', {}).values())
+                fp = files[-1] if files else (job or {}).get('filepath')
+            if fp and os.path.isfile(fp) and Path(fp).suffix.lower() in manager.VIDEO_EXTS:
+                return Path(fp).resolve()
+        return None
 
     def manage(self, path, data):
         """Thao tác của Thư viện và Cài đặt."""
@@ -869,6 +928,7 @@ class Handler(BaseHTTPRequestHandler):
                 files = manager.leftovers(root)
                 ok = manager.send_to_recycle_bin(files)
                 shutil.rmtree(THUMB_DIR, ignore_errors=True)
+                shutil.rmtree(inpaint.CACHE_DIR, ignore_errors=True)
                 return self.send_json({'ok': ok, 'deleted': len(files) if ok else 0})
 
             if path == '/api/settings':
@@ -970,6 +1030,28 @@ class Handler(BaseHTTPRequestHandler):
             if not thumb:
                 return self.send_error(404)
             self.send_media(str(thumb), content_type='image/jpeg')
+        elif path == '/api/inpaint/status':
+            self.send_json(inpaint.get_engine_status())
+        elif path == '/api/inpaint/source':
+            qs = urllib.parse.parse_qs(query)
+            fp = self.resolve_inpaint_source((qs.get('path') or [''])[0], (qs.get('job_id') or [''])[0])
+            self.send_media(str(fp) if fp else None)
+        elif path == '/api/inpaint/preview-video':
+            qs = urllib.parse.parse_qs(query)
+            name = (qs.get('file') or [''])[0]
+            target = manager.resolve_in(inpaint.CACHE_DIR / 'previews', name)
+            self.send_media(str(target) if target and target.is_file() else None, content_type='video/mp4')
+        elif path == '/api/inpaint/frame':
+            qs = urllib.parse.parse_qs(query)
+            fp = self.resolve_inpaint_source((qs.get('path') or [''])[0], (qs.get('job_id') or [''])[0])
+            if not fp:
+                return self.send_error(404)
+            try:
+                t_sec = float((qs.get('t') or ['0'])[0])
+                png = inpaint.extract_frame_cached(fp, t_sec)
+                self.send_media(str(png), content_type='image/png')
+            except Exception as e:
+                self.send_json({'error': str(e)[:300]}, 422)
         elif path == '/api/settings':
             root = download_folder()
             self.send_json({
@@ -1093,7 +1175,43 @@ class Handler(BaseHTTPRequestHandler):
                 old = jobs.get(data.get('id'))
             if not old:
                 return self.send_json({'error': 'Không tìm thấy'}, 404)
+            if old.get('mode') == 'inpaint':
+                src = Path(old.get('source_file') or '')
+                if not src.is_file():
+                    return self.send_json({'error': 'File video gốc không còn tồn tại'}, 404)
+                j = start_inpaint_job(src, old.get('options', {}).get('boxes') or [])
+                return self.send_json(public_job(j))
             self.send_json(public_job(start_job(old['url'], old['options'], {'title': old['title'], 'thumbnail': old.get('thumbnail')})))
+
+        elif path == '/api/inpaint/setup':
+            threading.Thread(target=inpaint.ensure_ai_engine, daemon=True).start()
+            self.send_json({'ok': True})
+
+        elif path == '/api/inpaint/mask-preview':
+            fp = self.resolve_inpaint_source(data.get('path') or '', data.get('job_id') or '')
+            if not fp:
+                return self.send_json({'error': 'Không tìm thấy file video'}, 404)
+            try:
+                res = inpaint.generate_mask_preview(fp, float(data.get('timestamp') or 0.0), data.get('boxes') or [])
+                self.send_json(res)
+            except Exception as e:
+                self.send_json({'error': str(e)[:400]}, 422)
+
+        elif path == '/api/inpaint/start':
+            fp = self.resolve_inpaint_source(data.get('path') or '', data.get('job_id') or '')
+            if not fp:
+                return self.send_json({'error': 'Không tìm thấy file video'}, 404)
+            boxes = data.get('boxes') or []
+            if not boxes:
+                return self.send_json({'error': 'Hãy kéo chuột khoanh ít nhất 1 vùng logo trên khung video'}, 400)
+            p_start = data.get('preview_start')
+            p_dur = data.get('preview_duration')
+            job = start_inpaint_job(
+                fp, boxes,
+                preview_start=float(p_start) if p_start is not None else None,
+                preview_duration=float(p_dur) if p_dur is not None else None,
+            )
+            self.send_json(public_job(job))
 
         elif path == '/api/update/check':
             apply_now = bool(data.get('apply')) and not remote
@@ -1611,6 +1729,8 @@ def main():
     if '--smoke-test' in sys.argv:
         if not (BASE_DIR / 'index.html').is_file() or not (BASE_DIR / 'login.html').is_file():
             raise RuntimeError(f'Missing GUI HTML in {BASE_DIR}')
+        if not inpaint.worker_script_path().is_file():
+            raise RuntimeError(f'Missing ProPainter worker script in {BASE_DIR}')
         import Cryptodome  # noqa: F401
         import brotli  # noqa: F401
         import certifi as _cf
