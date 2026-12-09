@@ -120,7 +120,8 @@ def _detect_gpu_label() -> tuple[str, str]:
         with contextlib.suppress(Exception):
             r = subprocess.run(
                 [nvsmi, '--query-gpu=name', '--format=csv,noheader'],
-                capture_output=True, text=True, timeout=3, creationflags=NO_WINDOW,
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=3, creationflags=NO_WINDOW,
             )
             if r.returncode == 0 and r.stdout.strip():
                 return 'cuda', r.stdout.strip().splitlines()[0].strip()
@@ -415,7 +416,11 @@ def generate_mask_preview(video_path: Path, timestamp: float, boxes: list[dict])
             'out_json': str(out_file),
         }, ensure_ascii=False), encoding='utf-8')
         cmd = [rt['python'], str(worker_script_path()), '--mode', 'preview-mask', '--spec', str(spec_file)]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
+        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
+        r = subprocess.run(
+            cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+            env=env, timeout=60, creationflags=NO_WINDOW,
+        )
         if r.returncode != 0 or not out_file.is_file():
             err = (r.stderr or r.stdout or 'Lỗi tạo Mask preview').strip()
             raise RuntimeError(err[-400:])
@@ -467,7 +472,7 @@ def run_inpaint_job(
             }, ensure_ascii=False), encoding='utf-8')
 
             cmd = [rt['python'], str(worker_script_path()), '--mode', 'run-video', '--spec', str(spec_path)]
-            env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
+            env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding='utf-8', errors='replace', env=env, creationflags=NO_WINDOW,

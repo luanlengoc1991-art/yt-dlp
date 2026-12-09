@@ -293,6 +293,28 @@ class TestStudioInpaintIntegration(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_probe_video_handles_vietnamese_and_fullwidth_quote_filename(self):
+        import shutil
+        import subprocess
+        ffmpeg_bin = shutil.which('ffmpeg')
+        ffprobe_bin = shutil.which('ffprobe')
+        if not ffmpeg_bin or not ffprobe_bin:
+            self.skipTest('ffmpeg/ffprobe not installed')
+        with tempfile.TemporaryDirectory() as tmp:
+            # 'ờ' in 'người' encodes to UTF-8 E1 BB 9D; byte 0x9D crashes Windows cp1252 subprocess text=True
+            tricky_mp4 = Path(tmp) / 'The Kross đã lên đèn, thiếu một người ＂bay cùng em＂ [7715430950766759186].mp4'
+            subprocess.run(
+                [
+                    ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+                    '-f', 'lavfi', '-i', 'color=c=black:s=320x240:d=0.2',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', str(tricky_mp4),
+                ],
+                check=True,
+            )
+            meta = worker.probe_video(ffprobe_bin, str(tricky_mp4))
+            self.assertEqual(meta['width'], 320)
+            self.assertEqual(meta['height'], 240)
+
 
 if __name__ == '__main__':
     unittest.main()

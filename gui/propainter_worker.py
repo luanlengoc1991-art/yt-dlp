@@ -30,7 +30,10 @@ def emit(stage: str, percent: float | None = None, **extra):
     payload = {'stage': stage, **extra}
     if percent is not None:
         payload['percent'] = round(float(percent), 1)
-    print('STUDIO_PROGRESS:' + json.dumps(payload, ensure_ascii=False), flush=True)
+    try:
+        print('STUDIO_PROGRESS:' + json.dumps(payload, ensure_ascii=False), flush=True)
+    except UnicodeEncodeError:
+        print('STUDIO_PROGRESS:' + json.dumps(payload, ensure_ascii=True), flush=True)
 
 
 def _disk_kernel(radius: int) -> np.ndarray:
@@ -769,8 +772,9 @@ def probe_video(ffprobe_bin: str, video_path: str) -> dict:
         ffprobe_bin, '-v', 'error', '-print_format', 'json',
         '-show_format', '-show_streams', video_path,
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, check=True, creationflags=NO_WINDOW)
-    info = json.loads(r.stdout)
+    r = subprocess.run(cmd, capture_output=True, check=True, creationflags=NO_WINDOW)
+    raw = (r.stdout or b'').decode('utf-8', 'replace')
+    info = json.loads(raw)
     vstream = next((s for s in info.get('streams') or [] if s.get('codec_type') == 'video'), None)
     if not vstream:
         raise RuntimeError('Không tìm thấy luồng hình ảnh trong video')
@@ -1086,6 +1090,10 @@ def build_mask_preview_overlay(
 
 
 def main():
+    for _s in ('stdout', 'stderr'):
+        _stream = getattr(sys, _s, None)
+        if _stream is not None and hasattr(_stream, 'reconfigure'):
+            _stream.reconfigure(encoding='utf-8', errors='replace')
     ap = argparse.ArgumentParser()
     ap.add_argument('--mode', required=True, choices=['probe-env', 'preview-mask', 'run-video'])
     ap.add_argument('--spec', help='Đường dẫn file JSON tham số')
