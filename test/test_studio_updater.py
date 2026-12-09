@@ -206,6 +206,31 @@ class TestStudioUpdater(unittest.TestCase):
             self.assertEqual(installed_bin.read_bytes(), b'NEW-MAC')
             self.assertEqual(studio_server.update_target['path'], str(installed_bin))
 
+    def test_configure_ca_bundle_overwrites_stale_mei_cert_paths(self):
+        dead_ca = r'C:\Users\ADMIN\AppData\Local\Temp\_MEI338002\certifi\cacert.pem'
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_app_data = Path(tmp) / 'yt-dlp-studio'
+            fake_src_ca = Path(tmp) / 'bundled_cacert.pem'
+            fake_src_ca.write_bytes(b'-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n')
+            env_patch = {
+                'SSL_CERT_FILE': dead_ca,
+                'REQUESTS_CA_BUNDLE': dead_ca,
+                'CURL_CA_BUNDLE': dead_ca,
+            }
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(studio_server, 'APP_DATA_DIR', fake_app_data),
+            ):
+                resolved = studio_server.configure_ca_bundle(source_ca=str(fake_src_ca))
+                self.assertTrue(os.path.isfile(resolved))
+                self.assertNotIn('_MEI', resolved)
+                for key in ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'):
+                    self.assertEqual(os.environ.get(key), resolved)
+
+                spawn_env = studio_server.clean_spawn_env()
+                for key in ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'):
+                    self.assertNotIn('_MEI', spawn_env.get(key, ''))
+
 
 if __name__ == '__main__':
     unittest.main()

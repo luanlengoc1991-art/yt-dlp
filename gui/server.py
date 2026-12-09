@@ -26,6 +26,20 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+_CA_ENV_KEYS = ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE')
+
+
+def clean_spawn_env(**extra):
+    """Tạo môi trường sạch cho tiến trình mới, loại bỏ đường dẫn CA _MEI tạm đã xoá của tiến trình cũ."""
+    env = dict(os.environ)
+    for k in _CA_ENV_KEYS:
+        v = env.get(k) or ''
+        if '_MEI' in v or (v and not os.path.isfile(v)):
+            env.pop(k, None)
+    env.update(extra)
+    return env
+
+
 if (getattr(sys, 'frozen', False) and '--after-update' in sys.argv
         and os.environ.get('YTDLP_STUDIO_CLEAN') != '1'):
     # Bản cũ (<= 1.2.0) khởi động lại mà không reset môi trường PyInstaller, nên tiến trình này
@@ -36,9 +50,58 @@ if (getattr(sys, 'frozen', False) and '--after-update' in sys.argv
         if os.name == 'nt' else {'start_new_session': True}
     )
     subprocess.Popen([sys.executable, *sys.argv[1:]], close_fds=True,
-                     env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1', YTDLP_STUDIO_CLEAN='1'),
+                     env=clean_spawn_env(PYINSTALLER_RESET_ENVIRONMENT='1', YTDLP_STUDIO_CLEAN='1'),
                      **_spawn_kw)
     sys.exit(0)
+
+if sys.platform == 'darwin':
+    for _p in ('/opt/homebrew/bin', '/usr/local/bin'):
+        if os.path.isdir(_p) and _p not in os.environ.get('PATH', '').split(os.pathsep):
+            os.environ['PATH'] = _p + os.pathsep + os.environ.get('PATH', '')
+    APP_DATA_DIR = Path.home() / 'Library' / 'Application Support' / 'yt-dlp-studio'
+    DEFAULT_FOLDER = str(Path.home() / 'Downloads' / 'yt-dlp')
+else:
+    APP_DATA_DIR = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'yt-dlp-studio'
+    # Máy nào có ổ D thì lưu ở D, không thì vào thư mục Downloads của người dùng
+    DEFAULT_FOLDER = r'D:\Downloads\yt-dlp' if os.path.isdir('D:\\') else str(Path.home() / 'Downloads' / 'yt-dlp')
+
+
+def configure_ca_bundle(source_ca=None):
+    """Sao chép cacert.pem ra thư mục cố định ngoài _MEI và ghi đè cả 3 biến SSL/CURL trước khi nạp yt_dlp."""
+    for k in _CA_ENV_KEYS:
+        v = os.environ.get(k) or ''
+        if '_MEI' in v or (v and not os.path.isfile(v)):
+            os.environ.pop(k, None)
+    src = source_ca
+    if not src:
+        with contextlib.suppress(Exception):
+            import certifi
+            src = certifi.where()
+    if not src or not os.path.isfile(src):
+        return None
+    ca_target = Path(src)
+    with contextlib.suppress(OSError):
+        persist_dir = APP_DATA_DIR
+        if os.name == 'nt':
+            try:
+                str(persist_dir).encode('ascii')
+            except UnicodeEncodeError:
+                persist_dir = Path(os.environ.get('PROGRAMDATA') or r'C:\Users\Public') / 'yt-dlp-studio'
+        persist_dir.mkdir(parents=True, exist_ok=True)
+        persist_ca = persist_dir / 'cacert.pem'
+        src_size = os.path.getsize(src)
+        if not persist_ca.is_file() or persist_ca.stat().st_size != src_size:
+            tmp_ca = persist_dir / f'cacert.{os.getpid()}.tmp'
+            shutil.copyfile(src, tmp_ca)
+            os.replace(tmp_ca, persist_ca)
+        ca_target = persist_ca
+    resolved = str(ca_target)
+    for k in _CA_ENV_KEYS:
+        os.environ[k] = resolved
+    return resolved
+
+
+configure_ca_bundle()
 
 if getattr(sys, 'frozen', False):
     BASE_DIR = Path(sys._MEIPASS) / 'gui'
@@ -55,25 +118,8 @@ import inpaint  # noqa: E402
 import manager  # noqa: E402
 from studio_version import FALLBACK_UPDATE_URL, STUDIO_VERSION, UPDATE_URL  # noqa: E402
 
-with contextlib.suppress(Exception):
-    import certifi
-    _ca = certifi.where()
-    if _ca and os.path.isfile(_ca):
-        os.environ.setdefault('SSL_CERT_FILE', _ca)
-        os.environ.setdefault('REQUESTS_CA_BUNDLE', _ca)
-
 BOOT_TIME = time.monotonic()
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-if sys.platform == 'darwin':
-    for _p in ('/opt/homebrew/bin', '/usr/local/bin'):
-        if os.path.isdir(_p) and _p not in os.environ.get('PATH', '').split(os.pathsep):
-            os.environ['PATH'] = _p + os.pathsep + os.environ.get('PATH', '')
-    APP_DATA_DIR = Path.home() / 'Library' / 'Application Support' / 'yt-dlp-studio'
-    DEFAULT_FOLDER = str(Path.home() / 'Downloads' / 'yt-dlp')
-else:
-    APP_DATA_DIR = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'yt-dlp-studio'
-    # Máy nào có ổ D thì lưu ở D, không thì vào thư mục Downloads của người dùng
-    DEFAULT_FOLDER = r'D:\Downloads\yt-dlp' if os.path.isdir('D:\\') else str(Path.home() / 'Downloads' / 'yt-dlp')
 PORT = int(os.environ.get('YTDLP_STUDIO_PORT') or 8765)  # đổi cổng chỉ để chạy thử
 # Bộ công cụ đi kèm (ffmpeg, ffprobe, deno): máy nào chưa có thì app tự tải về một lần
 TOOLS_DIR = APP_DATA_DIR / 'tools'
@@ -1493,7 +1539,7 @@ def restart_into_new_version():
     else:
         cmd = [sys.executable, str(Path(__file__).resolve()), '--after-update', *keep]
     subprocess.Popen(cmd, close_fds=True,
-                     env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1', YTDLP_STUDIO_CLEAN='1'),
+                     env=clean_spawn_env(PYINSTALLER_RESET_ENVIRONMENT='1', YTDLP_STUDIO_CLEAN='1'),
                      **spawn_kw)
     stop_tunnel()
     threading.Timer(0.5, lambda: os._exit(0)).start()
