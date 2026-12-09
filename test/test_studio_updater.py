@@ -231,6 +231,87 @@ class TestStudioUpdater(unittest.TestCase):
                 for key in ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'):
                     self.assertNotIn('_MEI', spawn_env.get(key, ''))
 
+    def test_pick_webview_storage_dir_isolates_when_locked_and_cleans_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_app_data = Path(tmp) / 'yt-dlp-studio'
+            primary = fake_app_data / 'webview'
+            lockfile = primary / 'EBWebView' / 'lockfile'
+            lockfile.parent.mkdir(parents=True, exist_ok=True)
+            lockfile.write_bytes(b'')
+
+            stale = fake_app_data / 'webview-999999'
+            (stale / 'EBWebView').mkdir(parents=True, exist_ok=True)
+            (stale / 'EBWebView' / 'lockfile').write_bytes(b'')
+
+            chosen, is_temp = studio_server.pick_webview_storage_dir(fake_app_data, force_isolated=False)
+            self.assertEqual(chosen, primary)
+            self.assertFalse(is_temp)
+            self.assertFalse(stale.exists())
+
+            chosen_iso, is_temp_iso = studio_server.pick_webview_storage_dir(fake_app_data, force_isolated=True)
+            self.assertNotEqual(chosen_iso, primary)
+            self.assertTrue(is_temp_iso)
+
+            if os.name == 'nt':
+                import ctypes
+                from ctypes import wintypes
+                k32 = ctypes.windll.kernel32
+                k32.CreateFileW.restype = wintypes.HANDLE
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                handle = k32.CreateFileW(str(lockfile), 0x80000000 | 0x40000000, 0, None, 3, 0, None)
+                self.assertNotIn(handle, (-1, 0xFFFFFFFFFFFFFFFF, None))
+                try:
+                    self.assertTrue(studio_server.is_webview_dir_locked(primary))
+                    chosen_locked, is_temp_locked = studio_server.pick_webview_storage_dir(
+                        fake_app_data, force_isolated=False,
+                    )
+                    self.assertNotEqual(chosen_locked, primary)
+                    self.assertTrue(is_temp_locked)
+                finally:
+                    k32.CloseHandle(handle)
+
+    def test_native_window_falls_back_when_webview2_logs_init_failure(self):
+        import logging
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_app_data = Path(tmp) / 'yt-dlp-studio'
+            destroyed = []
+
+            class _FakeEvents:
+                def __init__(self):
+                    self.shown = []
+
+                def __iadd__(self, cb):
+                    self.shown.append(cb)
+                    return self
+
+            class _FakeWin:
+                def __init__(self):
+                    self.events = types.SimpleNamespace(shown=_FakeEvents())
+
+                def destroy(self):
+                    destroyed.append(True)
+
+            fake_win = _FakeWin()
+
+            def fake_start(**kwargs):
+                logging.getLogger('pywebview').error(
+                    'WebView2 initialization failed with exception:\n (0x800700AA): The requested resource is in use.',
+                )
+
+            fake_webview = types.SimpleNamespace(
+                create_window=lambda *a, **kw: fake_win,
+                start=fake_start,
+            )
+            with (
+                mock.patch.object(studio_server, 'APP_DATA_DIR', fake_app_data),
+                mock.patch.dict(studio_server.sys.modules, {'webview': fake_webview}),
+            ):
+                ok = studio_server.native_window('http://127.0.0.1:8765', isolated_storage=True)
+                self.assertFalse(ok)
+                self.assertTrue(destroyed)
+
 
 if __name__ == '__main__':
     unittest.main()

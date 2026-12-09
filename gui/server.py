@@ -1688,20 +1688,100 @@ def dark_titlebar(title):
                     break
 
 
-def native_window(url):
+def focus_existing_window(title_prefix='yt-dlp Studio'):
+    """Nếu trên màn hình hiện tại đã có cửa sổ yt-dlp Studio đang mở/thu nhỏ thì đưa lên tiền cảnh."""
+    if os.name != 'nt':
+        return False
+    with contextlib.suppress(Exception):
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        targets = []
+        cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _each(hwnd, _):
+            if user32.IsWindowVisible(hwnd):
+                n = user32.GetWindowTextLengthW(hwnd)
+                if n:
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    user32.GetWindowTextW(hwnd, buf, n + 1)
+                    if buf.value.startswith(title_prefix):
+                        targets.append(hwnd)
+            return True
+
+        user32.EnumWindows(cb_type(_each), 0)
+        if targets:
+            hwnd = targets[0]
+            user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)  # SW_RESTORE / SW_SHOW
+            user32.SetForegroundWindow(hwnd)
+            return True
+    return False
+
+
+def is_webview_dir_locked(webview_dir):
+    """Kiểm tra EBWebView/lockfile có đang bị tiến trình msedgewebview2 khác giữ độc quyền hay không."""
+    lockfile = Path(webview_dir) / 'EBWebView' / 'lockfile'
+    if not lockfile.is_file():
+        return False
+    if os.name != 'nt':
+        return False
+    with contextlib.suppress(Exception):
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = k32.CreateFileW(str(lockfile), 0x80000000 | 0x40000000, 0, None, 3, 0, None)
+        if handle in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF, None):
+            return True
+        k32.CloseHandle(handle)
+    return False
+
+
+def pick_webview_storage_dir(app_data_dir, force_isolated=False):
+    """Chọn thư mục dữ liệu WebView2 không bị khóa (tránh lỗi HRESULT 0x800700AA) và dọn thư mục tạm cũ."""
+    root = Path(app_data_dir)
+    with contextlib.suppress(OSError):
+        for stale in root.glob('webview-*'):
+            if stale.is_dir() and not is_webview_dir_locked(stale):
+                shutil.rmtree(stale, ignore_errors=True)
+    primary = root / 'webview'
+    if force_isolated or is_webview_dir_locked(primary):
+        return root / f'webview-{os.getpid()}', True
+    return primary, False
+
+
+def native_window(url, isolated_storage=False):
     """Cửa sổ riêng của app (WebView2 trên Windows, WKWebView/Cocoa trên macOS), mở phóng to; chặn tới khi người dùng đóng cửa sổ.
-    Không có pywebview / WebView thì trả False để mở bằng trình duyệt như cũ."""
+    Không có pywebview / WebView hoặc WebView2 báo lỗi khởi tạo thì trả False để mở bằng trình duyệt."""
     try:
+        import logging
         import webview
     except Exception as e:
         print('Không nạp được pywebview, dùng trình duyệt:', e)
         return False
+    webview_dir, is_temp = pick_webview_storage_dir(APP_DATA_DIR, force_isolated=isolated_storage)
+    init_failed = [False]
+    pw_logger = logging.getLogger('pywebview')
+    win_ref = [None]
+
+    class _InitFailTrap(logging.Handler):
+        def emit(self, record):
+            if 'WebView2 initialization failed' in record.getMessage():
+                init_failed[0] = True
+                w = win_ref[0]
+                if w is not None:
+                    with contextlib.suppress(Exception):
+                        w.destroy()
+
+    trap = _InitFailTrap()
+    pw_logger.addHandler(trap)
     try:
-        webview_dir = APP_DATA_DIR / 'webview'
         webview_dir.mkdir(parents=True, exist_ok=True)
         title = f'yt-dlp Studio {STUDIO_VERSION}'
         win = webview.create_window(title, url, width=1440, height=940, min_size=(960, 640),
                                     maximized=True, background_color='#0b0d12', text_select=True)
+        win_ref[0] = win
         start_kw = {'private_mode': False, 'storage_path': str(webview_dir)}
         if os.name == 'nt':
             icon = None
@@ -1714,12 +1794,17 @@ def native_window(url):
             start_kw['icon'] = icon
             start_kw['gui'] = 'edgechromium'
         webview.start(**start_kw)
-        return True
+        return not init_failed[0]
     except Exception as e:
         import traceback
         print('Không mở được cửa sổ riêng, dùng trình duyệt:', e)
         traceback.print_exc()
         return False
+    finally:
+        pw_logger.removeHandler(trap)
+        if is_temp:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(webview_dir, ignore_errors=True)
 
 
 def open_window(url):
@@ -1819,7 +1904,7 @@ def main():
     # --background: chạy nền khi khởi động Windows, không mở cửa sổ
     no_window = '--no-browser' in sys.argv or '--background' in sys.argv
     if already:
-        if not no_window and not native_window(url):
+        if not no_window and not focus_existing_window() and not native_window(url, isolated_storage=True):
             open_window(url)
         return
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
@@ -1836,8 +1921,10 @@ def main():
             server.serve_forever()
         return
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    # Cửa sổ riêng: đóng cửa sổ thì đánh dấu đã mở để watchdog tắt hẳn khi hết lượt tải (trừ khi có tunnel).
+    # Cửa sổ riêng: đóng cửa sổ mà không còn việc nền / tunnel thì thoát ngay để nhả khóa WebView2 & cổng 8765.
     if native_window(url):
+        if not tunnel_enabled() and not has_active_jobs():
+            os._exit(0)
         with jobs_lock:
             clients['seen'] = True
         while True:
