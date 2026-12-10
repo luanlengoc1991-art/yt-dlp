@@ -566,8 +566,11 @@ def build_opts(job, options):
             opts['format'] = f'bv*{limit}+ba/b{limit}/bv*+ba/b'
             opts['merge_output_format'] = 'mp4/mkv'
             if options.get('compat'):
-                # Ưu tiên H.264 + AAC để mở được trên mọi trình phát / điện thoại
+                # Ưu tiên H.264 + AAC để mở được trên mọi trình phát / điện thoại cũ
                 opts['format_sort'] = ['res', 'vcodec:h264', 'acodec:aac']
+            else:
+                # Hướng A (1 chạm tải nhẹ): ưu tiên luồng nén hiện đại H.265 / AV1 / VP9 giữ nguyên độ phân giải & FPS cao nhất
+                opts['format_sort'] = ['res', 'fps', 'vcodec:h265', 'vcodec:av01', 'vcodec:vp9.2', 'vcodec:vp9']
         else:
             opts['format'] = f'b{limit}/b'
 
@@ -694,14 +697,23 @@ def run_job(job, options):
         update_job(job, status='cancelled')
         return
     auto_up = str((options or {}).get('auto_upscale') or '').lower().strip()
-    want_auto_up = auto_up in ('2k', '4k') and (options or {}).get('mode', 'video') != 'audio'
+    want_auto_up = auto_up in ('2k', '4k', 'slim') and (options or {}).get('mode', 'video') != 'audio'
+    want_auto_slim = (
+        not want_auto_up
+        and HAS_FFMPEG
+        and (options or {}).get('mode', 'video') != 'audio'
+        and not (options or {}).get('compat')
+        and bool((options or {}).get('auto_slim', True))
+    )
     dl_ok = False
     try:
-        dl_ok = _run_job(job, options, defer_done=want_auto_up)
+        dl_ok = _run_job(job, options, defer_done=(want_auto_up or want_auto_slim))
     finally:
         release_slot()
     if dl_ok and want_auto_up:
         _run_auto_upscale_after_download(job, options, auto_up)
+    elif dl_ok and want_auto_slim:
+        _run_auto_slim_after_download(job)
 
 
 def _run_job(job, options, defer_done=False):
@@ -760,10 +772,54 @@ def _run_auto_upscale_after_download(job, options, preset_norm: str):
             update_job(job, current_title=f'[{idx}/{len(vid_paths)}] {vp.name}')
         out_p = inpaint.run_upscale_job(
             job, vp, preset_norm, update_job,
-            target_fps=60, profile=prof, output_dir=None, finalize_done=False,
+            target_fps=0 if preset_norm == 'slim' else 60, profile=prof, output_dir=None, finalize_done=False,
         )
         if out_p is None:
             return
+    update_job(job, status='done', percent=100, speed=None, eta=None, stage=None)
+
+
+def _run_auto_slim_after_download(job):
+    """Tự động nén nhẹ H.265 Smart AQ (hvc1) ngay tại chỗ cho các video tải về có bitrate phình nặng,
+    bỏ qua tức thì (0s) nếu nền tảng đã trả luồng AV1/H.265 siêu nhẹ sẵn."""
+    with jobs_lock:
+        file_map = dict(job.get('_files') or {})
+        raw_paths = list(file_map.values())
+        if not raw_paths and job.get('filepath'):
+            raw_paths = [job['filepath']]
+    vid_entries: list[tuple[str | None, Path]] = []
+    seen_p = set()
+    for k, p in (list(file_map.items()) or [(None, rp) for rp in raw_paths]):
+        if p and os.path.isfile(p) and Path(p).suffix.lower() in manager.VIDEO_EXTS:
+            rp = str(Path(p).resolve())
+            if rp not in seen_p:
+                seen_p.add(rp)
+                vid_entries.append((k, Path(rp)))
+    if not vid_entries:
+        update_job(job, status='done', percent=100, speed=None, eta=None, stage=None)
+        return
+
+    for k, vp in vid_entries:
+        if job.get('cancel'):
+            update_job(job, status='cancelled', stage=None)
+            return
+        dst_mp4 = vp.with_suffix('.mp4')
+        with contextlib.suppress(Exception):
+            res = inpaint.slim_video_direct(
+                vp, dst_mp4, force_slim=False,
+                progress_cb=lambda stg, pct: update_job(job, status='processing', stage=stg, percent=pct),
+                cancel_check=lambda: bool(job.get('cancel')),
+            )
+            if res.get('cancelled') or job.get('cancel'):
+                update_job(job, status='cancelled', stage=None)
+                return
+            if res.get('ok') and not res.get('skipped') and dst_mp4.is_file():
+                if dst_mp4.resolve() != vp.resolve():
+                    vp.unlink(missing_ok=True)
+                with jobs_lock:
+                    if k is not None and '_files' in job:
+                        job['_files'][k] = str(dst_mp4)
+                update_job(job, filepath=str(dst_mp4))
     update_job(job, status='done', percent=100, speed=None, eta=None, stage=None)
 
 
@@ -820,6 +876,15 @@ def start_inpaint_job(video_path: Path, boxes: list[dict], preview_start=None, p
     return job
 
 
+def _norm_upscale_preset(raw: str | None) -> str:
+    v = str(raw or '4k').lower().strip()
+    if v in ('slim', 'compress'):
+        return 'slim'
+    if v == '2k':
+        return '2k'
+    return '4k'
+
+
 def start_upscale_job(
     video_path: Path,
     preset: str = '4k',
@@ -828,13 +893,14 @@ def start_upscale_job(
     profile: str = 'auto',
     output_dir: Path | None = None,
 ):
-    preset_norm = '2k' if str(preset or '').lower() == '2k' else '4k'
+    preset_norm = _norm_upscale_preset(preset)
+    is_slim = preset_norm == 'slim'
     prof_norm = str(profile or 'auto').lower().strip()
     if prof_norm not in ('auto', 'human', 'general'):
         prof_norm = 'auto'
-    prof_tag = ' · Khóa Người' if prof_norm == 'human' else ' · Video thường' if prof_norm == 'general' else ''
-    fps_val = int(target_fps or 60)
-    badge = f'{preset_norm.upper()} {fps_val}' if fps_val > 0 else f'AI {preset_norm.upper()}'
+    prof_tag = '' if is_slim else (' · Khóa Người' if prof_norm == 'human' else ' · Video thường' if prof_norm == 'general' else '')
+    fps_val = 0 if is_slim else int(target_fps or 60)
+    badge = 'H.265 NHẸ' if is_slim else (f'{preset_norm.upper()} {fps_val}' if fps_val > 0 else f'AI {preset_norm.upper()}')
     dest_folder = Path(output_dir) if output_dir else video_path.parent
     thumb = thumbnail
     if not thumb:
@@ -842,16 +908,26 @@ def start_upscale_job(
             rel = os.path.relpath(str(video_path), download_folder()).replace('\\', '/')
             if not rel.startswith('..'):
                 thumb = f'/api/library/thumb?path={urllib.parse.quote(rel)}&v={int(video_path.stat().st_mtime)}'
+    title_txt = (
+        f'⚡ Nén nhẹ H.265 (Giữ nét gốc): {video_path.name}'
+        if is_slim
+        else f'✨ Nâng nét {preset_norm.upper()} · {fps_val}fps{prof_tag}: {video_path.name}'
+    )
+    stage_txt = (
+        'Đang nén nhẹ H.265 Smart AQ (giữ nguyên nét & FPS gốc)…'
+        if is_slim
+        else f'Đang khởi động GPU nâng nét {preset_norm.upper()} · {fps_val}fps…'
+    )
     job = {
         'id': uuid.uuid4().hex[:10],
         'url': str(video_path),
         'source_file': str(video_path),
-        'title': f'✨ Nâng nét {preset_norm.upper()} · {fps_val}fps{prof_tag}: {video_path.name}',
+        'title': title_txt,
         'thumbnail': thumb,
         'mode': 'upscale',
         'quality': badge,
         'status': 'processing',
-        'stage': f'Đang khởi động GPU nâng nét {preset_norm.upper()} · {fps_val}fps…',
+        'stage': stage_txt,
         'percent': 1,
         'cancel': False,
         'folder': str(dest_folder),
@@ -1287,7 +1363,7 @@ class Handler(BaseHTTPRequestHandler):
         if ext not in manager.VIDEO_EXTS:
             return self.send_json({'error': f'Định dạng {ext} không phải là file video được hỗ trợ'}, 400)
 
-        preset = '2k' if str((qs.get('preset') or ['4k'])[0]).lower() == '2k' else '4k'
+        preset = _norm_upscale_preset((qs.get('preset') or ['4k'])[0])
         profile = str((qs.get('profile') or ['auto'])[0]).lower().strip()
         if profile not in ('auto', 'human', 'general'):
             profile = 'auto'
@@ -1452,10 +1528,10 @@ class Handler(BaseHTTPRequestHandler):
             src_job_id = data.get('job_id') or ''
             fp = self.resolve_inpaint_source(data.get('path') or '', src_job_id)
             if not fp:
-                return self.send_json({'error': 'Không tìm thấy file video để nâng nét'}, 404)
-            preset = '2k' if str(data.get('preset') or '').lower() == '2k' else '4k'
+                return self.send_json({'error': 'Không tìm thấy file video để xử lý'}, 404)
+            preset = _norm_upscale_preset(data.get('preset'))
             profile = str(data.get('profile') or 'auto').lower().strip()
-            target_fps = int(data.get('target_fps') or 60)
+            target_fps = 0 if preset == 'slim' else int(data.get('target_fps') or 60)
             src_thumb = None
             if src_job_id:
                 with jobs_lock:
@@ -1477,9 +1553,9 @@ class Handler(BaseHTTPRequestHandler):
                 if cand.suffix.lower() not in manager.VIDEO_EXTS:
                     return self.send_json({'error': f'File không phải định dạng video hợp lệ: {cand.name}'}, 400)
                 valid_files.append(cand.resolve())
-            preset = '2k' if str(data.get('preset') or '').lower() == '2k' else '4k'
+            preset = _norm_upscale_preset(data.get('preset'))
             profile = str(data.get('profile') or 'auto').lower().strip()
-            target_fps = int(data.get('target_fps') or 60)
+            target_fps = 0 if preset == 'slim' else int(data.get('target_fps') or 60)
             save_to_lib = bool(data.get('save_to_library', True))
             lib_root = Path(download_folder()).resolve()
             created = []

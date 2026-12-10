@@ -202,6 +202,42 @@ class TestUpscaleGeometryAndSchedule(unittest.TestCase):
                 single_dts.append(dt)
         self.assertGreater(float(np.mean(double_dts)), float(np.mean(single_dts)) * 1.35)
 
+    def test_smart_hevc_encoder_and_one_tap_slim_compression(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'Demo [99].mp4'
+            p.write_bytes(b'00')
+            slim_out = inpaint.build_upscale_output_path(p, 'slim', fps_tag='')
+            self.assertEqual(slim_out.name, 'Demo [99] [Nén nhẹ].mp4')
+
+            enc = uw.pick_h264_encoder('ffmpeg', preset='4k')
+            # Must use H.265/HEVC hvc1 (Cách A) when hardware/software HEVC is available, else H.264 fallback
+            self.assertIn(enc[1], ('hevc_nvenc', 'hevc_videotoolbox', 'libx265', 'h264_nvenc', 'libx264'))
+            if 'hevc' in enc[1] or '265' in enc[1]:
+                self.assertIn('hvc1', enc)
+
+            # Generate a 1.5s bloated 25 Mbps noisy+moving 720p30 test clip and verify 1-tap slim shrinks >40% keeping dims
+            bloated = Path(tmp) / 'bloated.mp4'
+            slimmed = Path(tmp) / 'slimmed.mp4'
+            import subprocess
+            subprocess.run([
+                'ffmpeg', '-hide_banner', '-loglevel', 'error',
+                '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=30:duration=1.5',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.5',
+                '-c:v', 'libx264', '-b:v', '18M', '-minrate', '18M', '-maxrate', '18M', '-bufsize', '18M', '-preset', 'ultrafast',
+                '-c:a', 'aac', '-b:a', '128k', '-pix_fmt', 'yuv420p', '-y', str(bloated),
+            ], check=True)
+            res = uw.compress_video_smart(str(bloated), str(slimmed), force_slim=True)
+            self.assertTrue(res['ok'])
+            self.assertTrue(slimmed.is_file())
+            self.assertLess(slimmed.stat().st_size, bloated.stat().st_size * 0.60)
+            meta = uw.probe_video('ffprobe', str(slimmed))
+            self.assertEqual((meta['width'], meta['height']), (1280, 720))
+            self.assertTrue(meta['has_audio'])
+
+            # Second pass with force_slim=False on already-slimmed file must smart-skip without re-encoding!
+            res_skip = uw.compress_video_smart(str(slimmed), str(Path(tmp) / 'skip.mp4'), force_slim=False)
+            self.assertTrue(res_skip['skipped'])
+
 
 class TestUpscaleNeuralAndFidelity(unittest.TestCase):
     def test_srvgg_tiled_matches_full_inference_and_fidelity_blend_locks_structure(self):

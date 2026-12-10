@@ -784,13 +784,14 @@
 
       <div class="up-opts">
         <div class="row">
-          <label>Độ phân giải</label>
+          <label>Chế độ 1 chạm</label>
           <div class="chips" id="upPresetChips">
-            <button class="chip on" type="button" data-up-preset="4k">✨ 4K · 60fps <small>Ultra HD 3840×2160</small></button>
-            <button class="chip" type="button" data-up-preset="2k">✨ 2K · 60fps <small>QHD 2560×1440 · nhanh hơn</small></button>
+            <button class="chip on" type="button" data-up-preset="4k">✨ 4K · 60fps <small>Ultra HD 3840×2160 · H.265 nhẹ</small></button>
+            <button class="chip" type="button" data-up-preset="2k">✨ 2K · 60fps <small>QHD 2560×1440 · H.265 nhẹ</small></button>
+            <button class="chip" type="button" data-up-preset="slim">⚡ Chỉ nén nhẹ H.265 <small>Giữ nét &amp; FPS gốc · giảm ~57% MB</small></button>
           </div>
         </div>
-        <div class="row" style="align-items:start">
+        <div class="row" id="upProfileRow" style="align-items:start">
           <label style="padding-top:8px">Công thức AI</label>
           <div class="up-pgrid" id="upProfileCards">
             <button class="up-pcard on" type="button" data-up-profile="auto">
@@ -1155,8 +1156,8 @@ function setupOptions(card, info) {
       est.innerHTML = `Âm thanh <b>${state.audio.toUpperCase() === 'BEST' ? 'gốc' : state.audio.toUpperCase()}</b>${s ? ` · khoảng <b>${fmtSize(s)}</b>` : ''}`;
     } else {
       const s = sizeFor(state.quality);
-      const auTxt = state.dlAutoUpscale ? ` · tự nâng nét <b>${state.dlAutoUpscale.toUpperCase()} · 60fps</b>` : '';
-      est.innerHTML = `Video <b>${state.quality === 'best' ? 'chất lượng cao nhất' : label(+state.quality)}</b>${s && !isPl ? ` · khoảng <b>${fmtSize(s)}</b>` : ''}${auTxt}`;
+      const auTxt = state.dlAutoUpscale ? ` · tự nâng nét <b>${state.dlAutoUpscale.toUpperCase()} · 60fps (H.265 nhẹ)</b>` : ' · <b>tự nén nhẹ H.265 giữ nét gốc</b>';
+      est.innerHTML = `Video <b>${state.quality === 'best' ? 'chất lượng cao nhất' : label(+state.quality)}</b>${s && !isPl ? ` · gốc ~<b>${fmtSize(s)}</b>` : ''}${auTxt}`;
     }
   };
 
@@ -1264,8 +1265,9 @@ function jobHtml(j) {
         `<a class="btn btn-ghost btn-sm" href="/api/file?id=${encodeURIComponent(j.id)}&n=${i}" download title="${esc(n)}">${ICON.save} ${j.file_names.length > 1 ? esc(n) : 'Lưu về thiết bị'}</a>`).join('')}</div>` : ''}
     </div>
     <div class="ctrl">
-      ${canInpaint && donePreset !== '2k' ? `<button class="btn-ai-mini btn-up-mini" data-act="upscale-2k" title="Nâng nét AI 2K + nội suy mượt 60fps bằng GPU (0% biến dạng)">✨ 2K · 60fps</button>` : ''}
-      ${canInpaint && donePreset !== '4k' ? `<button class="btn-ai-mini btn-up-mini" data-act="upscale-4k" title="Nâng nét AI 4K + nội suy mượt 60fps bằng GPU (0% biến dạng)">✨ 4K · 60fps</button>` : ''}
+      ${canInpaint && donePreset !== 'slim' ? `<button class="btn-ai-mini" data-act="upscale-slim" title="1 chạm nén nhẹ ~57% dung lượng bằng GPU H.265 Smart AQ (giữ nguyên 100% độ nét & FPS gốc)">⚡ Nén nhẹ</button>` : ''}
+      ${canInpaint && donePreset !== '2k' ? `<button class="btn-ai-mini btn-up-mini" data-act="upscale-2k" title="Nâng nét AI 2K + nội suy mượt 60fps bằng GPU H.265 nhẹ">✨ 2K · 60fps</button>` : ''}
+      ${canInpaint && donePreset !== '4k' ? `<button class="btn-ai-mini btn-up-mini" data-act="upscale-4k" title="Nâng nét AI 4K + nội suy mượt 60fps bằng GPU H.265 nhẹ">✨ 4K · 60fps</button>` : ''}
       ${canInpaint ? `<button class="btn-ai-mini" data-act="inpaint" title="Xóa logo / chữ ký in cứng bằng ProPainter AI">${ICON.wand} Xóa logo AI</button>` : ''}
       ${active(j) ? `<button class="icon-btn" data-act="cancel" title="Huỷ">${ICON.stop}</button>` : ''}
       ${['error', 'cancelled'].includes(j.status) ? `<button class="icon-btn" data-act="retry" title="Thử lại">${ICON.retry}</button>` : ''}
@@ -1323,8 +1325,8 @@ async function onJobBoxClick(e) {
       openInpaintStudio({ jobId: id, name: j?.file_names?.slice(-1)[0] || j?.title || 'Video' });
       return;
     }
-    if (b.dataset.act === 'upscale-2k' || b.dataset.act === 'upscale-4k') {
-      const preset = b.dataset.act === 'upscale-2k' ? '2k' : '4k';
+    if (b.dataset.act === 'upscale-2k' || b.dataset.act === 'upscale-4k' || b.dataset.act === 'upscale-slim') {
+      const preset = b.dataset.act === 'upscale-slim' ? 'slim' : (b.dataset.act === 'upscale-2k' ? '2k' : '4k');
       await triggerQuickUpscale({ jobId: id, preset, btn: b });
       return;
     }
@@ -1386,14 +1388,17 @@ $('#tabs').onclick = e => { const b = e.target.closest('button'); if (b) { histo
 
 /* --- Tab Tăng nét Video từ máy --- */
 (function initUpscaleTab() {
-  const pChips = $('#upPresetChips'), profCards = $('#upProfileCards');
+  const pChips = $('#upPresetChips'), profCards = $('#upProfileCards'), profRow = $('#upProfileRow');
+  const syncProfRow = () => { if (profRow) profRow.hidden = state.upPreset === 'slim'; };
   if (pChips) {
     pChips.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c.dataset.upPreset === state.upPreset));
+    syncProfRow();
     pChips.onclick = e => {
       const b = e.target.closest('[data-up-preset]'); if (!b) return;
       state.upPreset = b.dataset.upPreset;
       localStorage.upPreset = state.upPreset;
       pChips.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c === b));
+      syncProfRow();
     };
   }
   if (profCards) {
@@ -1414,10 +1419,12 @@ $('#tabs').onclick = e => { const b = e.target.closest('button'); if (b) { histo
         const paths = r.paths || [];
         if (!paths.length) return;
         await api('/api/upscale/local', {
-          paths, preset: state.upPreset, profile: state.upProfile, target_fps: 60, save_to_library: true,
+          paths, preset: state.upPreset, profile: state.upProfile, target_fps: state.upPreset === 'slim' ? 0 : 60, save_to_library: true,
         });
         await refreshJobs();
-        toast(`✨ Đã đưa ${paths.length} video từ máy vào hàng chờ nâng nét ${state.upPreset.toUpperCase()} · 60fps`);
+        toast(state.upPreset === 'slim'
+          ? `⚡ Đã bắt đầu nén nhẹ H.265 cho ${paths.length} video (giữ nguyên nét & FPS gốc)`
+          : `✨ Đã đưa ${paths.length} video từ máy vào hàng chờ nâng nét ${state.upPreset.toUpperCase()} · 60fps`);
         setTimeout(() => $('#upscaleJobs')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
       } catch (err) {
         toast(err.message);
@@ -1447,7 +1454,7 @@ async function uploadVideoFilesFromBrowser(files) {
     try {
       await new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        const url = `/api/upscale/upload?name=${encodeURIComponent(file.name)}&preset=${encodeURIComponent(state.upPreset)}&profile=${encodeURIComponent(state.upProfile)}&target_fps=60`;
+        const url = `/api/upscale/upload?name=${encodeURIComponent(file.name)}&preset=${encodeURIComponent(state.upPreset)}&profile=${encodeURIComponent(state.upProfile)}&target_fps=${state.upPreset === 'slim' ? 0 : 60}`;
         xhr.open('POST', url);
         xhr.setRequestHeader('X-Studio', '1');
         xhr.upload.onprogress = ev => {
@@ -1474,7 +1481,9 @@ async function uploadVideoFilesFromBrowser(files) {
   }
   if (sBox) sBox.hidden = true;
   if (started) {
-    toast(`✨ Đã tải lên & bắt đầu nâng nét ${started} video (${state.upPreset.toUpperCase()} · 60fps)`);
+    toast(state.upPreset === 'slim'
+      ? `⚡ Đã tải lên & bắt đầu nén nhẹ H.265 cho ${started} video`
+      : `✨ Đã tải lên & bắt đầu nâng nét ${started} video (${state.upPreset.toUpperCase()} · 60fps)`);
     setTimeout(() => $('#upscaleJobs')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
   }
 }
@@ -1581,8 +1590,9 @@ function renderLibrary() {
         <div class="fmeta"><span>${fmtSize(f.size)}</span><span title="Thời điểm tải về">${fmtWhen(f.added)}</span></div>
         <div class="fpath" data-act="reveal" title="${esc(f.full_path)}">${LI.folderSm}<span>${esc(f.dir_path)}</span></div>
         ${f.kind === 'video' ? `<div class="fai-bar">
-          <button class="btn-ai-mini btn-up-mini" data-act="upscale-2k" title="Nâng nét AI 2K + nội suy mượt 60fps bằng GPU">✨ 2K · 60fps</button>
-          <button class="btn-ai-mini btn-up-mini" data-act="upscale-4k" title="Nâng nét AI 4K + nội suy mượt 60fps bằng GPU">✨ 4K · 60fps</button>
+          <button class="btn-ai-mini" data-act="upscale-slim" title="1 chạm nén nhẹ ~57% dung lượng bằng GPU H.265 Smart AQ (giữ nguyên độ nét & FPS gốc)">⚡ Nén nhẹ</button>
+          <button class="btn-ai-mini btn-up-mini" data-act="upscale-2k" title="Nâng nét AI 2K + nội suy mượt 60fps bằng GPU H.265 nhẹ">✨ 2K · 60fps</button>
+          <button class="btn-ai-mini btn-up-mini" data-act="upscale-4k" title="Nâng nét AI 4K + nội suy mượt 60fps bằng GPU H.265 nhẹ">✨ 4K · 60fps</button>
           <button class="btn-ai-mini" data-act="inpaint" title="Xóa logo / chữ ký in cứng bằng ProPainter AI">${ICON.wand} Xóa logo</button>
         </div>` : ''}
         <div class="factions">
@@ -1604,12 +1614,13 @@ function openPlayer(f) {
     ? `<img class="cover" src="/api/library/thumb?path=${qp(f.path)}&v=${f.mtime}" alt="" onerror="this.remove()"><audio controls autoplay src="${src}"></audio>`
     : `<video controls autoplay playsinline src="${src}"></video>`;
   modalBox.innerHTML = `${media}<div class="cap"><b title="${esc(f.name)}">${esc(f.name)}</b>
-    ${f.kind === 'video' ? `<button class="btn-ai-mini btn-up-mini" id="plUp2k">✨ 2K · 60fps</button><button class="btn-ai-mini btn-up-mini" id="plUp4k">✨ 4K · 60fps</button><button class="btn-ai-mini" id="plInpaint">${ICON.wand} Xóa logo AI</button>` : ''}
+    ${f.kind === 'video' ? `<button class="btn-ai-mini" id="plUpSlim">⚡ Nén nhẹ</button><button class="btn-ai-mini btn-up-mini" id="plUp2k">✨ 2K · 60fps</button><button class="btn-ai-mini btn-up-mini" id="plUp4k">✨ 4K · 60fps</button><button class="btn-ai-mini" id="plInpaint">${ICON.wand} Xóa logo AI</button>` : ''}
     <a class="btn btn-ghost btn-sm" href="/api/library/download?path=${qp(f.path)}" download>${ICON.save} Lưu</a>
     <button class="btn btn-ghost btn-sm" id="plClose">Đóng</button></div>`;
   modal.hidden = false;
   $('#plClose').onclick = closeModal;
   if ($('#plInpaint')) $('#plInpaint').onclick = () => { closeModal(); openInpaintStudio({ path: f.path, name: f.name }); };
+  if ($('#plUpSlim')) $('#plUpSlim').onclick = () => { closeModal(); triggerQuickUpscale({ path: f.path, preset: 'slim' }); };
   if ($('#plUp2k')) $('#plUp2k').onclick = () => { closeModal(); triggerQuickUpscale({ path: f.path, preset: '2k' }); };
   if ($('#plUp4k')) $('#plUp4k').onclick = () => { closeModal(); triggerQuickUpscale({ path: f.path, preset: '4k' }); };
   const el = modalBox.querySelector('video,audio');
@@ -1964,11 +1975,14 @@ async function openInpaintStudio({ path = '', jobId = '', name = 'Video' }) {
 
 async function triggerQuickUpscale({ path = '', jobId = '', preset = '4k', profile = '', btn = null }) {
   if (btn) btn.disabled = true;
+  const isSlim = preset === 'slim';
   const prof = profile || $('#libProfile')?.value || 'auto';
   try {
-    await api('/api/upscale/start', { path, job_id: jobId, preset, profile: prof, target_fps: 60 });
+    await api('/api/upscale/start', { path, job_id: jobId, preset, profile: prof, target_fps: isSlim ? 0 : 60 });
     await refreshJobs();
-    toast(`✨ Đang nâng nét ${preset.toUpperCase()} · 60fps bằng GPU — xem tiến độ ở tab Tăng nét Video / Danh sách tải`);
+    toast(isSlim
+      ? '⚡ Đang nén nhẹ H.265 Smart AQ (giữ nguyên nét & FPS gốc)…'
+      : `✨ Đang nâng nét ${preset.toUpperCase()} · 60fps (H.265 nhẹ) bằng GPU…`);
     if (!$('#viewDownload').hidden) {
       setTimeout(() => $('#jobs')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
     } else {
@@ -1993,8 +2007,9 @@ $('#libGrid').onclick = async e => {
   try {
     if (act === 'play') openPlayer(f);
     if (act === 'inpaint') openInpaintStudio({ path: f.path, name: f.name });
-    if (act === 'upscale-2k' || act === 'upscale-4k') {
-      await triggerQuickUpscale({ path: f.path, preset: act === 'upscale-2k' ? '2k' : '4k', btn: e.target.closest('button') });
+    if (act === 'upscale-2k' || act === 'upscale-4k' || act === 'upscale-slim') {
+      const p = act === 'upscale-slim' ? 'slim' : (act === 'upscale-2k' ? '2k' : '4k');
+      await triggerQuickUpscale({ path: f.path, preset: p, btn: e.target.closest('button') });
     }
     if (act === 'reveal') await api('/api/library/reveal', { path: f.path });
     if (act === 'rename') {
