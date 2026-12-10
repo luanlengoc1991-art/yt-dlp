@@ -359,10 +359,10 @@ def fidelity_blend(
     bicubic_base: torch.Tensor,
     out_h: int,
     out_w: int,
-    strength: float = 0.92,
+    strength: float = 0.86,
 ) -> torch.Tensor:
-    """Khóa cấu trúc gốc (0% biến dạng): chỉ lấy chi tiết cạnh sắc nét tần số cao từ AI,
-    loại bỏ trôi cấu trúc/màu sắc tần số thấp để khuôn mặt, mắt mũi và chữ viết giữ nguyên 100%."""
+    """Khóa cấu trúc gốc (0% biến dạng, tự nhiên như máy quay thật): chỉ lấy chi tiết cạnh tần số cao
+    mềm mại từ AI, loại bỏ trôi cấu trúc/màu sắc tần số thấp để khuôn mặt, môi, răng giữ nguyên 100%."""
     base = bicubic_base
     if base.shape[-2:] != (out_h, out_w):
         base = F.interpolate(base, size=(out_h, out_w), mode='bicubic', align_corners=False)
@@ -376,28 +376,49 @@ def fidelity_blend(
     diff = sr - base
     low_drift = F.avg_pool2d(F.pad(diff, (4, 4, 4, 4), mode='replicate'), kernel_size=9, stride=1)
     micro_edge = sr - F.avg_pool2d(F.pad(sr, (1, 1, 1, 1), mode='replicate'), kernel_size=3, stride=1)
-    hf_detail = (diff - 0.80 * low_drift) + 0.22 * micro_edge
-    hf_clamped = torch.tanh(hf_detail / 0.17) * 0.17
+    hf_detail = (diff - 0.80 * low_drift) + 0.08 * micro_edge
+    hf_clamped = torch.tanh(hf_detail / 0.15) * 0.15
     return (base + strength * hf_clamped).clamp(0.0, 1.0)
 
 
-# ---------------------------------------------------------------- Mạng Nội Suy Khung Hình RIFE v4.9
+def temporal_stabilize_keyframe(
+    prev_hr: torch.Tensor | None,
+    curr_hr: torch.Tensor,
+    next_hr: torch.Tensor | None,
+) -> torch.Tensor:
+    """Khử rung/nhấp nháy vi mô (Temporal Bilateral Micro-Stabilizer) trên da mặt, răng và nền tĩnh
+    giữa các keyframe, nhưng giữ nguyên 100% độ sắc bén cho chuyển động môi/mắt nhanh (diff >= 0.03)."""
+    out = curr_hr
+    w_sum = torch.zeros_like(curr_hr)
+    acc = torch.zeros_like(curr_hr)
+    if prev_hr is not None:
+        w_p = ((0.030 - (curr_hr - prev_hr).abs()) / 0.030).clamp(0.0, 1.0) * 0.16
+        w_sum = w_sum + w_p
+        acc = acc + prev_hr * w_p
+    if next_hr is not None:
+        w_n = ((0.030 - (curr_hr - next_hr).abs()) / 0.030).clamp(0.0, 1.0) * 0.16
+        w_sum = w_sum + w_n
+        acc = acc + next_hr * w_n
+    return (out * (1.0 - w_sum) + acc).clamp(0.0, 1.0)
+
+
+# ---------------------------------------------------------------- Mạng Nội Suy Khung Hình RIFE v4.26 (5-Tầng)
 def anti_ghost_merge(
     w0_hr: torch.Tensor,
     w1_hr: torch.Tensor,
     logit_hr: torch.Tensor,
     timestep: float = 0.5,
 ) -> torch.Tensor:
-    """Chống bóng ma nhép miệng / răng / chớp mắt (Disocclusion Sharpness Guard):
-    Ở vùng chuyển động khớp nhau giữ pha trộn mượt; ở vùng che khuất (răng mở/đóng sau môi có sai số
-    warp cục bộ cao) tự động làm sắc mặt nạ chọn bề mặt thật gần thời điểm nhất thay vì trộn mờ 50/50."""
+    """Pha trộn che khuất liên tục mượt C-vô cùng theo thời gian (KHÔNG nhảy bậc thang ở alpha=0.5):
+    Tận dụng mặt nạ che khuất 5 tầng đã học của RIFE v4.26 kết hợp ưu tiên tuyến tính nhẹ (1 - 2*t),
+    giúp môi và răng mở/đóng mượt tự nhiên như người thật 60fps, không bị cứng 24fps hay bóng ma."""
     err = F.avg_pool2d(
         F.pad((w0_hr - w1_hr).abs().amax(dim=1, keepdim=True), (2, 2, 2, 2), mode='replicate'),
         kernel_size=5, stride=1,
     )
-    disocc = ((err - 0.085) / 0.11).clamp(0.0, 1.0)
-    dir_bias = 3.2 if float(timestep) <= 0.5 else -3.2
-    sharp_logit = logit_hr * (1.0 + 7.0 * disocc) + disocc * dir_bias
+    disocc = ((err - 0.13) / 0.15).clamp(0.0, 1.0)
+    cont_prior = (1.0 - 2.0 * float(timestep)) * 0.75
+    sharp_logit = logit_hr * (1.0 + 1.2 * disocc) + disocc * cont_prior
     blend = torch.sigmoid(sharp_logit)
     return (w0_hr * blend + w1_hr * (1.0 - blend)).clamp(0.0, 1.0)
 
@@ -434,7 +455,20 @@ class _ResConv(nn.Module):
         return self.relu(self.conv(x) * self.beta + x)
 
 
-class _IFBlock47(nn.Module):
+class _Head426(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.cnn0 = nn.Conv2d(3, 16, 3, 2, 1)
+        self.cnn1 = nn.Conv2d(16, 16, 3, 1, 1)
+        self.cnn2 = nn.Conv2d(16, 16, 3, 1, 1)
+        self.cnn3 = nn.ConvTranspose2d(16, 4, 4, 2, 1)
+        self.relu = nn.LeakyReLU(0.2, True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.cnn3(self.relu(self.cnn2(self.relu(self.cnn1(self.relu(self.cnn0(x)))))))
+
+
+class _IFBlock426(nn.Module):
     def __init__(self, in_planes: int, c: int):
         super().__init__()
         self.conv0 = nn.Sequential(
@@ -442,7 +476,7 @@ class _IFBlock47(nn.Module):
             nn.Sequential(nn.Conv2d(c // 2, c, 3, 2, 1), nn.LeakyReLU(0.2, True)),
         )
         self.convblock = nn.Sequential(*[_ResConv(c) for _ in range(8)])
-        self.lastconv = nn.Sequential(nn.ConvTranspose2d(c, 24, 4, 2, 1), nn.PixelShuffle(2))
+        self.lastconv = nn.Sequential(nn.ConvTranspose2d(c, 52, 4, 2, 1), nn.PixelShuffle(2))
 
     def forward(self, x: torch.Tensor, flow: torch.Tensor | None = None, scale: float = 1.0):
         if scale != 1.0:
@@ -451,27 +485,25 @@ class _IFBlock47(nn.Module):
             if scale != 1.0:
                 flow = F.interpolate(flow, scale_factor=1.0 / scale, mode='bilinear', align_corners=False) / scale
             x = torch.cat((x, flow), dim=1)
-        feat = self.convblock(self.conv0(x))
-        tmp = self.lastconv(feat)
+        tmp = self.lastconv(self.convblock(self.conv0(x)))
         if scale != 1.0:
             tmp = F.interpolate(tmp, scale_factor=scale, mode='bilinear', align_corners=False)
-        return tmp[:, :4] * scale, tmp[:, 4:5]
+        return tmp[:, :4] * scale, tmp[:, 4:5], tmp[:, 5:]
 
 
-class RIFE49Net(nn.Module):
-    """RIFE v4.9 (arch 4.7) hỗ trợ timestep bất kỳ t in (0, 1) & tái sử dụng đặc trưng encode(frame)."""
+class RIFE426Net(nn.Module):
+    """RIFE v4.26 (5-tầng + bộ nhớ đặc trưng ẩn feat 8 kênh) theo dõi chính xác cử động môi, răng, mí mắt."""
 
     def __init__(self):
         super().__init__()
-        self.block0 = _IFBlock47(15, c=192)
-        self.block1 = _IFBlock47(20, c=128)
-        self.block2 = _IFBlock47(20, c=96)
-        self.block3 = _IFBlock47(20, c=64)
-        self.encode = nn.Sequential(nn.Conv2d(3, 16, 3, 2, 1), nn.ConvTranspose2d(16, 4, 4, 2, 1))
+        self.block0 = _IFBlock426(15, c=192)
+        self.block1 = _IFBlock426(28, c=128)
+        self.block2 = _IFBlock426(28, c=96)
+        self.block3 = _IFBlock426(28, c=64)
+        self.block4 = _IFBlock426(28, c=32)
+        self.encode = _Head426()
 
     def prepare_flow_input(self, img_hr: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, float]:
-        """Hạ chiều luồng ước lượng chuyển động xuống 0.5x khi ảnh >= 2K (nhanh gấp ~4x),
-        nhưng vẫn warp trực tiếp trên khung hình 2K/4K gốc để giữ 100% độ sắc nét."""
         _, _, h, w = img_hr.shape
         flow_down = 2.0 if max(h, w) >= 2000 else 1.0
         src = (
@@ -485,6 +517,43 @@ class RIFE49Net(nn.Module):
         feat = self.encode(padded)
         return padded, feat, flow_down
 
+    def _run_dir(
+        self,
+        p0: torch.Tensor,
+        p1: torch.Tensor,
+        f0: torch.Tensor,
+        f1: torch.Tensor,
+        t_val: float,
+        scale_list: tuple[float, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        t_chan = torch.full(
+            (p0.shape[0], 1, p0.shape[2], p0.shape[3]),
+            float(t_val), dtype=p0.dtype, device=p0.device,
+        )
+        blocks = (self.block0, self.block1, self.block2, self.block3, self.block4)
+        w0, w1 = p0, p1
+        flow: torch.Tensor | None = None
+        mask: torch.Tensor | None = None
+        feat: torch.Tensor | None = None
+        for i, blk in enumerate(blocks):
+            sc = scale_list[i]
+            if flow is None:
+                flow, mask, feat = blk(torch.cat((p0, p1, f0, f1, t_chan), dim=1), None, scale=sc)
+            else:
+                assert mask is not None and feat is not None
+                wf0 = _flow_warp(f0, flow[:, :2])
+                wf1 = _flow_warp(f1, flow[:, 2:4])
+                fd, mask, feat = blk(
+                    torch.cat((w0, w1, wf0, wf1, t_chan, mask, feat), dim=1),
+                    flow, scale=sc,
+                )
+                flow = flow + fd
+            if i < len(blocks) - 1:
+                w0 = _flow_warp(p0, flow[:, :2])
+                w1 = _flow_warp(p1, flow[:, 2:4])
+        assert flow is not None and mask is not None
+        return flow, mask
+
     def interpolate(
         self,
         img0_hr: torch.Tensor,
@@ -495,83 +564,45 @@ class RIFE49Net(nn.Module):
         f1: torch.Tensor,
         flow_down: float = 1.0,
         timestep: float = 0.5,
-        scale_list: tuple[float, ...] = (8.0, 4.0, 2.0, 1.0),
+        scale_list: tuple[float, ...] = (4.0, 2.0, 1.0, 1.0, 1.0),
         ensemble: bool = True,
     ) -> torch.Tensor:
         t_val = float(timestep)
-        t0 = torch.full(
-            (img0_pad.shape[0], 1, img0_pad.shape[2], img0_pad.shape[3]),
-            t_val, dtype=img0_pad.dtype, device=img0_pad.device,
-        )
-        t1 = torch.full_like(t0, 1.0 - t_val) if ensemble else None
-        blocks = (self.block0, self.block1, self.block2, self.block3)
-        warped0 = img0_pad
-        warped1 = img1_pad
-        flow = None
-        mask = None
-        for i, blk in enumerate(blocks):
-            sc = scale_list[i]
-            if flow is None:
-                fd0, m0 = blk(torch.cat((img0_pad, img1_pad, f0, f1, t0), dim=1), None, scale=sc)
-                if ensemble and t1 is not None:
-                    fd1, m1 = blk(torch.cat((img1_pad, img0_pad, f1, f0, t1), dim=1), None, scale=sc)
-                    flow = (fd0 + torch.cat((fd1[:, 2:4], fd1[:, :2]), dim=1)) * 0.5
-                    mask = (m0 - m1) * 0.5
-                else:
-                    flow, mask = fd0, m0
-            else:
-                assert mask is not None
-                wf0 = _flow_warp(f0, flow[:, :2])
-                wf1 = _flow_warp(f1, flow[:, 2:4])
-                fd0, m0 = blk(
-                    torch.cat((warped0, warped1, wf0, wf1, t0, mask), dim=1),
-                    flow, scale=sc,
-                )
-                if ensemble and t1 is not None:
-                    flow_rev = torch.cat((flow[:, 2:4], flow[:, :2]), dim=1)
-                    fd1, m1 = blk(
-                        torch.cat((warped1, warped0, wf1, wf0, t1, -mask), dim=1),
-                        flow_rev, scale=sc,
-                    )
-                    fd = (fd0 + torch.cat((fd1[:, 2:4], fd1[:, :2]), dim=1)) * 0.5
-                    mask = (m0 - m1) * 0.5
-                else:
-                    fd, mask = fd0, m0
-                flow = flow + fd
-            if i < len(blocks) - 1 or flow_down == 1.0:
-                warped0 = _flow_warp(img0_pad, flow[:, :2])
-                warped1 = _flow_warp(img1_pad, flow[:, 2:4])
+        fl0, mk0 = self._run_dir(img0_pad, img1_pad, f0, f1, t_val, scale_list)
+        if ensemble:
+            fl1, mk1 = self._run_dir(img1_pad, img0_pad, f1, f0, 1.0 - t_val, scale_list)
+            flow = (fl0 + torch.cat((fl1[:, 2:4], fl1[:, :2]), dim=1)) * 0.5
+            mask = (mk0 - mk1) * 0.5
+        else:
+            flow, mask = fl0, mk0
 
-        assert flow is not None and mask is not None
         _, _, oh, ow = img0_hr.shape
-        if flow_down == 1.0:
-            return anti_ghost_merge(
-                warped0[:, :, :oh, :ow], warped1[:, :, :oh, :ow],
-                mask[:, :, :oh, :ow], timestep=t_val,
-            )
-
         sh = round(oh / flow_down)
         sw = round(ow / flow_down)
         flow_crop = flow[:, :, :sh, :sw]
         mask_crop = mask[:, :, :sh, :sw]
-        flow_hr = F.interpolate(flow_crop, size=(oh, ow), mode='bilinear', align_corners=False) * flow_down
-        logit_hr = F.interpolate(mask_crop, size=(oh, ow), mode='bilinear', align_corners=False)
+        if flow_down == 1.0:
+            flow_hr = flow_crop
+            logit_hr = mask_crop
+        else:
+            flow_hr = F.interpolate(flow_crop, size=(oh, ow), mode='bilinear', align_corners=False) * flow_down
+            logit_hr = F.interpolate(mask_crop, size=(oh, ow), mode='bilinear', align_corners=False)
         w0_hr = _flow_warp(img0_hr, flow_hr[:, :2])
         w1_hr = _flow_warp(img1_hr, flow_hr[:, 2:4])
         return anti_ghost_merge(w0_hr, w1_hr, logit_hr, timestep=t_val)
 
 
-def load_rife_model(weight_path: Path, device: torch.device, use_fp16: bool = True) -> RIFE49Net:
-    key = ('rife49', str(weight_path), str(device), use_fp16)
+def load_rife_model(weight_path: Path, device: torch.device, use_fp16: bool = True) -> RIFE426Net:
+    key = ('rife426', str(weight_path), str(device), use_fp16)
     if key in _MODEL_CACHE:
         return _MODEL_CACHE[key]
     raw = torch.load(weight_path, map_location='cpu', weights_only=False)
     sd = {
         k.removeprefix('module.'): v
         for k, v in raw.items()
-        if not k.startswith('module.teacher') and not k.startswith('teacher')
+        if 'teacher' not in k and 'caltime' not in k
     }
-    net = RIFE49Net()
+    net = RIFE426Net()
     net.load_state_dict(sd, strict=True)
     net.eval()
     dtype = torch.float16 if use_fp16 else torch.float32
@@ -718,8 +749,8 @@ def process_video_upscale(
             est_in_frames = len(cadence['keep_indices'])
 
     emit('Đang nạp model AI GPU…', 4.0)
-    sr_model = load_srvgg_model(sr_weight, device, use_fp16=use_half, dni_path=dni_weight_path)
-    rife_model = load_rife_model(weights_dir / 'rife49.pth', device, use_fp16=use_half) if do_interp else None
+    sr_model = load_srvgg_model(sr_weight, device, use_fp16=use_half, dni_path=dni_weight_path, dni_weight=0.78)
+    rife_model = load_rife_model(weights_dir / 'rife426.pth', device, use_fp16=use_half) if do_interp else None
 
     # Quyết định kích thước lô & chế độ chia ô theo VRAM thực tế để đạt FPS cao nhất mà không tràn bộ nhớ
     use_tiling = True
@@ -734,7 +765,8 @@ def process_video_upscale(
             use_tiling = False
             batch_size = 2
 
-    rife_scales = (8.0, 4.0, 2.0, 1.0)
+    # 3 tầng tinh chỉnh ở full độ phân giải luồng giúp môi, răng, lưỡi và mí mắt khớp đến sub-pixel
+    rife_scales = (4.0, 2.0, 1.0, 1.0, 1.0)
     frame_bytes_in = in_w * in_h * 3
     enc_opts = pick_h264_encoder(ffmpeg_bin, preset=preset_norm)
 
@@ -838,6 +870,67 @@ def process_video_upscale(
         u8 = (frame_chw[0].permute(1, 2, 0) * 255.0 + 0.5).clamp(0.0, 255.0).to(torch.uint8)
         return u8.contiguous().cpu().numpy()
 
+    stab_prev_raw: torch.Tensor | None = None
+    stab_curr_raw: torch.Tensor | None = None
+
+    def _emit_keyframe(curr_hr: torch.Tensor):
+        nonlocal in_idx, out_frames, out_m, prev_hr, prev_pad, prev_feat, flow_down
+        if not do_interp or rife_model is None:
+            write_q.put(_to_u8_cpu(curr_hr))
+            out_frames += 1
+        elif use_cadence_schedule and in_idx < len(true_times):
+            curr_pad, curr_feat, flow_down = rife_model.prepare_flow_input(curr_hr)
+            t1_u = true_times[in_idx]
+            if in_idx == 0:
+                while out_m < target_out_frames and (out_m / out_fps) <= t1_u + 1e-6:
+                    write_q.put(_to_u8_cpu(curr_hr))
+                    out_frames += 1
+                    out_m += 1
+            else:
+                assert prev_hr is not None and prev_pad is not None and prev_feat is not None
+                t0_u = true_times[in_idx - 1]
+                s0 = shot_ids[in_idx - 1]
+                s1 = shot_ids[in_idx]
+                hard_cut = (s0 != s1) or is_scene_cut(prev_hr, curr_hr)
+                cut_t = shot_starts.get(s1, (t0_u + t1_u) * 0.5)
+                while out_m < target_out_frames and (out_m / out_fps) <= t1_u + 1e-6:
+                    tau = out_m / out_fps
+                    if hard_cut:
+                        out_f = prev_hr if tau < cut_t - 1e-5 else curr_hr
+                    else:
+                        alpha = max(0.0, min(1.0, (tau - t0_u) / max(1e-5, t1_u - t0_u)))
+                        if alpha <= 0.015:
+                            out_f = prev_hr
+                        elif alpha >= 0.985:
+                            out_f = curr_hr
+                        else:
+                            out_f = rife_model.interpolate(
+                                prev_hr, curr_hr, prev_pad, curr_pad, prev_feat, curr_feat,
+                                flow_down=flow_down, timestep=alpha, scale_list=rife_scales,
+                                ensemble=True,
+                            )
+                    write_q.put(_to_u8_cpu(out_f))
+                    out_frames += 1
+                    out_m += 1
+            prev_hr, prev_pad, prev_feat = curr_hr, curr_pad, curr_feat
+        else:
+            curr_pad, curr_feat, flow_down = rife_model.prepare_flow_input(curr_hr)
+            if prev_hr is not None and prev_pad is not None and prev_feat is not None:
+                if is_scene_cut(prev_hr, curr_hr):
+                    mid_hr = prev_hr
+                else:
+                    mid_hr = rife_model.interpolate(
+                        prev_hr, curr_hr, prev_pad, curr_pad, prev_feat, curr_feat,
+                        flow_down=flow_down, timestep=0.5, scale_list=rife_scales,
+                        ensemble=True,
+                    )
+                write_q.put(_to_u8_cpu(mid_hr))
+                out_frames += 1
+            write_q.put(_to_u8_cpu(curr_hr))
+            out_frames += 1
+            prev_hr, prev_pad, prev_feat = curr_hr, curr_pad, curr_feat
+        in_idx += 1
+
     try:
         with torch.inference_mode():
             while True:
@@ -868,63 +961,19 @@ def process_video_upscale(
                 hr_batch = fidelity_blend(sr_raw, base, out_h=out_h, out_w=out_w)
 
                 for b_i in range(hr_batch.shape[0]):
-                    curr_hr = hr_batch[b_i:b_i + 1].contiguous()
-                    if not do_interp or rife_model is None:
-                        write_q.put(_to_u8_cpu(curr_hr))
-                        out_frames += 1
-                    elif use_cadence_schedule and in_idx < len(true_times):
-                        curr_pad, curr_feat, flow_down = rife_model.prepare_flow_input(curr_hr)
-                        t1_u = true_times[in_idx]
-                        if in_idx == 0:
-                            while out_m < target_out_frames and (out_m / out_fps) <= t1_u + 1e-6:
-                                write_q.put(_to_u8_cpu(curr_hr))
-                                out_frames += 1
-                                out_m += 1
-                        else:
-                            assert prev_hr is not None and prev_pad is not None and prev_feat is not None
-                            t0_u = true_times[in_idx - 1]
-                            s0 = shot_ids[in_idx - 1]
-                            s1 = shot_ids[in_idx]
-                            hard_cut = (s0 != s1) or is_scene_cut(prev_hr, curr_hr)
-                            cut_t = shot_starts.get(s1, (t0_u + t1_u) * 0.5)
-                            while out_m < target_out_frames and (out_m / out_fps) <= t1_u + 1e-6:
-                                tau = out_m / out_fps
-                                if hard_cut:
-                                    out_f = prev_hr if tau < cut_t - 1e-5 else curr_hr
-                                else:
-                                    alpha = max(0.0, min(1.0, (tau - t0_u) / max(1e-5, t1_u - t0_u)))
-                                    if alpha <= 0.03:
-                                        out_f = prev_hr
-                                    elif alpha >= 0.97:
-                                        out_f = curr_hr
-                                    else:
-                                        out_f = rife_model.interpolate(
-                                            prev_hr, curr_hr, prev_pad, curr_pad, prev_feat, curr_feat,
-                                            flow_down=flow_down, timestep=alpha, scale_list=rife_scales,
-                                            ensemble=True,
-                                        )
-                                write_q.put(_to_u8_cpu(out_f))
-                                out_frames += 1
-                                out_m += 1
-                        prev_hr, prev_pad, prev_feat = curr_hr, curr_pad, curr_feat
+                    next_raw = hr_batch[b_i:b_i + 1].contiguous()
+                    if stab_curr_raw is None:
+                        stab_curr_raw = next_raw
                     else:
-                        curr_pad, curr_feat, flow_down = rife_model.prepare_flow_input(curr_hr)
-                        if prev_hr is not None and prev_pad is not None and prev_feat is not None:
-                            if is_scene_cut(prev_hr, curr_hr):
-                                mid_hr = prev_hr
-                            else:
-                                mid_hr = rife_model.interpolate(
-                                    prev_hr, curr_hr, prev_pad, curr_pad, prev_feat, curr_feat,
-                                    flow_down=flow_down, timestep=0.5, scale_list=rife_scales,
-                                    ensemble=True,
-                                )
-                            write_q.put(_to_u8_cpu(mid_hr))
-                            out_frames += 1
-                        write_q.put(_to_u8_cpu(curr_hr))
-                        out_frames += 1
-                        prev_hr, prev_pad, prev_feat = curr_hr, curr_pad, curr_feat
-
-                    in_idx += 1
+                        p_ref = (
+                            stab_prev_raw
+                            if (stab_prev_raw is not None and not is_scene_cut(stab_prev_raw, stab_curr_raw))
+                            else None
+                        )
+                        n_ref = next_raw if not is_scene_cut(stab_curr_raw, next_raw) else None
+                        _emit_keyframe(temporal_stabilize_keyframe(p_ref, stab_curr_raw, n_ref))
+                        stab_prev_raw = stab_curr_raw
+                        stab_curr_raw = next_raw
 
                 now = time.perf_counter()
                 if now - last_emit >= 0.35 or in_idx >= est_in_frames:
@@ -933,6 +982,14 @@ def process_video_upscale(
                     cur_fps = out_frames / elapsed
                     pct = min(98.5, 5.0 + 93.5 * (in_idx / max(1, est_in_frames)))
                     emit(f'Đang tái tạo {tag_label} ({cur_fps:.1f} fps · {model_label})…', pct)
+
+            if stab_curr_raw is not None:
+                p_ref = (
+                    stab_prev_raw
+                    if (stab_prev_raw is not None and not is_scene_cut(stab_prev_raw, stab_curr_raw))
+                    else None
+                )
+                _emit_keyframe(temporal_stabilize_keyframe(p_ref, stab_curr_raw, None))
 
             if use_cadence_schedule and prev_hr is not None:
                 while out_m < target_out_frames:

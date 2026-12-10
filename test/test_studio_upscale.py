@@ -100,21 +100,29 @@ class TestUpscaleGeometryAndSchedule(unittest.TestCase):
         pause_plan = uw.detect_pulldown_and_true_times(pause_diffs, in_fps=30.0)
         self.assertEqual(pause_plan['dropped_dups'], 0)
 
-    def test_anti_ghost_merge_prevents_double_lip_ghosting_on_disocclusion(self):
-        # Disoccluded teeth (w0=0.85) vs closed lip (w1=0.20) with uncertain mask_logit=0.0
+    def test_smooth_occlusion_merge_is_continuous_across_midpoint_without_step_jump(self):
+        # Disoccluded teeth (w0=0.85) vs lip (w1=0.20) must transition smoothly across t=0.49 -> 0.51 (no 24fps step snap!)
         w0 = torch.full((1, 3, 16, 16), 0.85)
         w1 = torch.full((1, 3, 16, 16), 0.20)
         logit = torch.zeros((1, 1, 16, 16))
-        merged = uw.anti_ghost_merge(w0, w1, logit, timestep=0.5)
-        # Must NOT sit at blurry 50/50 average (0.525); must snap cleanly toward a solid surface
-        val = merged.mean().item()
-        self.assertGreater(abs(val - 0.525), 0.22)
+        m_49 = uw.anti_ghost_merge(w0, w1, logit, timestep=0.49).mean().item()
+        m_51 = uw.anti_ghost_merge(w0, w1, logit, timestep=0.51).mean().item()
+        self.assertLess(abs(m_49 - m_51), 0.02, f'Discontinuous jump across t=0.5: {m_49} vs {m_51}')
+        # Monotonic progression from t=0.2 -> t=0.5 -> t=0.8
+        m_20 = uw.anti_ghost_merge(w0, w1, logit, timestep=0.20).mean().item()
+        m_80 = uw.anti_ghost_merge(w0, w1, logit, timestep=0.80).mean().item()
+        self.assertGreater(m_20, m_49)
+        self.assertGreater(m_51, m_80)
 
-        # Coherent motion (|w0 - w1| = 0.03) -> smooth 50/50 blend preserved
-        c0 = torch.full((1, 3, 16, 16), 0.50)
-        c1 = torch.full((1, 3, 16, 16), 0.53)
-        merged_coherent = uw.anti_ghost_merge(c0, c1, logit, timestep=0.5)
-        self.assertAlmostEqual(merged_coherent.mean().item(), 0.515, delta=0.01)
+        # Temporal micro-stabilizer smooths tiny flicker (<0.03) but preserves fast lip movement (>0.20)
+        curr = torch.full((1, 3, 8, 8), 0.50)
+        prv_flicker = torch.full((1, 3, 8, 8), 0.51)
+        nxt_flicker = torch.full((1, 3, 8, 8), 0.51)
+        stab = uw.temporal_stabilize_keyframe(prv_flicker, curr, nxt_flicker)
+        self.assertGreater(stab.mean().item(), 0.501)
+        fast_lip = torch.full((1, 3, 8, 8), 0.85)
+        stab_fast = uw.temporal_stabilize_keyframe(fast_lip, curr, fast_lip)
+        self.assertAlmostEqual(stab_fast.mean().item(), 0.50, places=5)
 
 
 class TestUpscaleNeuralAndFidelity(unittest.TestCase):

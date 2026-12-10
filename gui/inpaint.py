@@ -58,12 +58,10 @@ UPSCALE_WEIGHT_FILES = (
         ('https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth',),
     ),
     (
-        'rife49.pth',
-        21_345_000,
+        'rife426.pth',
+        24_620_531,
         (
-            'https://huggingface.co/marduk191/rife/resolve/main/rife49.pth',
-            'https://huggingface.co/hfmaster/models-moved/resolve/main/rife/rife49.pth',
-            'https://huggingface.co/MachineDelusions/RIFE/resolve/main/rife49.pth',
+            'https://github.com/Fannovel16/ComfyUI-Frame-Interpolation/releases/download/models/rife426.pth',
         ),
     ),
 )
