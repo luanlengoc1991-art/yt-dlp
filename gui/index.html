@@ -616,7 +616,38 @@
   .btn-up-mini:hover { border-color: #15a4cf; color: #fff; }
   .fai-bar { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 9px; }
   .fai-bar .btn-ai-mini { height: 28px; padding: 0 8px; font-size: 11.5px; border-radius: 8px; }
-  @media (max-width: 860px) { .inp-grid { grid-template-columns: 1fr; max-height: 88vh; overflow-y: auto; } .inp-right { overflow: visible; } }
+  /* ===== Studio Nâng nét Video AI từ máy (2K/4K · 60fps · Khóa Người & Video thường) ===== */
+  .up-drop {
+    margin-top: 4px; padding: 30px 24px; border-radius: 22px; text-align: center;
+    background: rgba(6,11,8,.78); border: 1.5px dashed rgba(21,164,207,.55);
+    transition: border-color .18s, background .18s, box-shadow .18s;
+  }
+  .up-drop.drag { border-color: #2fea74; background: rgba(47,234,116,.09); box-shadow: 0 0 0 4px rgba(47,234,116,.14); }
+  .up-drop h2 { margin: 8px 0 6px; font-size: 20px; font-weight: 600; letter-spacing: -.02em; }
+  .up-drop p { margin: 0 auto 18px; color: var(--muted); font-size: 13.5px; max-width: 620px; }
+  .up-btns { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+  .up-opts {
+    margin-top: 18px; padding: 18px 20px; border-radius: 18px;
+    background: rgba(18,18,18,.92); border: 1px solid var(--line-2); display: grid; gap: 16px;
+  }
+  .up-pgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .up-pcard {
+    text-align: left; padding: 12px 14px; border-radius: 14px; background: #141719;
+    border: 1px solid var(--line-2); transition: all .16s; display: grid; gap: 4px;
+  }
+  .up-pcard:hover { border-color: #4b5563; }
+  .up-pcard.on {
+    border-color: #2fea74; background: linear-gradient(135deg, rgba(21,164,207,.16), rgba(47,234,116,.14));
+    box-shadow: 0 0 0 1px rgba(47,234,116,.32);
+  }
+  .up-pcard b { font-size: 13.5px; color: var(--text); display: flex; align-items: center; gap: 6px; }
+  .up-pcard small { font-size: 12px; color: var(--muted); line-height: 1.4; font-weight: 400; }
+  .up-stream { margin-top: 14px; padding: 12px 16px; border-radius: 14px; background: #15191c; border: 1px solid rgba(21,164,207,.4); text-align: left; }
+  @media (max-width: 860px) {
+    .inp-grid { grid-template-columns: 1fr; max-height: 88vh; overflow-y: auto; }
+    .inp-right { overflow: visible; }
+    .up-pgrid { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -632,6 +663,10 @@
       <button data-view="download" class="on">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
         Tải xuống <span class="badge" id="tabBadge" hidden>0</span>
+      </button>
+      <button data-view="upscale">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/></svg>
+        Tăng nét Video <span class="badge" id="upTabBadge" hidden>0</span>
       </button>
       <button data-view="library">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
@@ -714,6 +749,81 @@
   <div class="jobs" id="jobs"></div>
   </main>
 
+  <main class="view" id="viewUpscale" hidden>
+    <section class="hero">
+      <div class="hero-head">
+        <h1>Tải video từ máy, <em>nâng nét 2K / 4K · 60fps</em></h1>
+        <span>MP4 · MOV · MKV · WebM · AVI · mọi tỷ lệ 9:16 TikTok, 1:1, 4:5, 16:9 · giữ nguyên 100% âm thanh</span>
+      </div>
+
+      <div class="up-drop" id="upDropzone">
+        <div style="color:#2fea74;display:inline-grid;place-items:center;width:52px;height:52px;border-radius:16px;background:rgba(47,234,116,.12);border:1px solid rgba(47,234,116,.32)">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 20h16"/></svg>
+        </div>
+        <h2>Kéo thả video từ máy tính vào đây để nâng nét</h2>
+        <p>Chọn 1 hoặc nhiều video cùng lúc (TikTok, Facebook Reels, video quay điện thoại, video AI xuất ra…). Hỗ trợ tự động khử giật khung lặp 24→30fps và nội suy mượt 60fps bằng GPU.</p>
+        <div class="up-btns">
+          <button class="btn btn-primary local-only" id="btnPickLocalVideos" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span>Chọn video từ máy…</span>
+          </button>
+          <button class="btn btn-ghost" id="btnUploadBrowserVideos" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 20h16"/></svg>
+            <span>Tải file video lên</span>
+          </button>
+          <input type="file" id="upFileInput" accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.m4v,.ts,.flv" multiple hidden>
+        </div>
+        <div class="up-stream" id="upStreamBox" hidden>
+          <div style="display:flex;justify-content:space-between;font-size:13px;font-weight:600">
+            <span id="upStreamLabel">Đang tải video lên…</span>
+            <span id="upStreamPct">0%</span>
+          </div>
+          <div class="progress" style="margin:8px 0 0"><div id="upStreamFill" style="width:0%"></div></div>
+        </div>
+      </div>
+
+      <div class="up-opts">
+        <div class="row">
+          <label>Độ phân giải</label>
+          <div class="chips" id="upPresetChips">
+            <button class="chip on" type="button" data-up-preset="4k">✨ 4K · 60fps <small>Ultra HD 3840×2160</small></button>
+            <button class="chip" type="button" data-up-preset="2k">✨ 2K · 60fps <small>QHD 2560×1440 · nhanh hơn</small></button>
+          </div>
+        </div>
+        <div class="row" style="align-items:start">
+          <label style="padding-top:8px">Công thức AI</label>
+          <div class="up-pgrid" id="upProfileCards">
+            <button class="up-pcard on" type="button" data-up-profile="auto">
+              <b>🤖 Tự động nhận diện</b>
+              <small>Tự quét khuôn mặt: có người thì khóa chuẩn mặt/răng/môi, không có người dùng chuẩn Video thường.</small>
+            </button>
+            <button class="up-pcard" type="button" data-up-profile="human">
+              <b>👤 Người & Khẩu hình</b>
+              <small>Khóa cứng công thức chính bảo vệ mặt, răng, viền môi và nhép miệng 60fps mượt tự nhiên như người thật.</small>
+            </button>
+            <button class="up-pcard" type="button" data-up-profile="general">
+              <b>🏞️ Video thường</b>
+              <small>Tối ưu chi tiết sắc nét chuẩn 0% biến dạng cho phong cảnh, flycam, sản phẩm, kiến trúc, đường phố.</small>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="savebar">
+      <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+      <div class="tx"><small>Video nâng nét xong được lưu vào thư viện Studio</small><b class="saveFolder">…</b></div>
+      <button class="btn btn-ghost btn-sm local-only" data-save="pick">Đổi thư mục…</button>
+      <button class="btn btn-ghost btn-sm local-only" data-save="open">Mở thư mục</button>
+    </div>
+
+    <div class="section-head">
+      <h3>Tiến trình nâng nét AI <span class="count" id="upJobCount">0</span></h3>
+      <button class="btn btn-ghost btn-sm" id="btnClearUp">Xoá mục đã xong</button>
+    </div>
+    <div class="jobs" id="upscaleJobs"></div>
+  </main>
+
   <main class="view" id="viewLibrary" hidden>
     <div class="savebar">
       <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
@@ -737,6 +847,11 @@
         <option value="old">Cũ nhất</option>
         <option value="name">Tên A–Z</option>
         <option value="big">Dung lượng lớn</option>
+      </select>
+      <select class="input" id="libProfile" style="width:auto;max-width:215px" title="Công thức áp dụng khi bấm nút ✨ 2K/4K · 60fps nhanh">
+        <option value="auto" selected>🤖 AI: Tự nhận diện</option>
+        <option value="human">👤 AI: Khóa Người</option>
+        <option value="general">🏞️ AI: Video thường</option>
       </select>
       <button class="btn btn-ghost btn-sm" id="libSelect">Chọn nhiều</button>
     </div>
@@ -789,6 +904,21 @@
       <label>Chọn mục</label>
       <div class="field"><input class="input" id="plItems" placeholder="Để trống = tải hết. Ví dụ: 1-5,8,10"></div>
     </div>
+    <div class="row" id="rowAutoUpscale">
+      <label>Nâng nét AI</label>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <div class="chips" id="chipsAutoUpscale">
+          <button class="chip on" type="button" data-au="">Giữ bản gốc</button>
+          <button class="chip" type="button" data-au="2k">✨ Tự nâng 2K · 60fps</button>
+          <button class="chip" type="button" data-au="4k">✨ Tự nâng 4K · 60fps</button>
+        </div>
+        <select class="input" id="optUpscaleProfile" hidden style="height:36px;max-width:230px;font-size:13px" title="Công thức nâng nét cho video tải về">
+          <option value="auto" selected>🤖 Tự nhận diện Người / Thường</option>
+          <option value="human">👤 Khóa công thức Người</option>
+          <option value="general">🏞️ Chuẩn Video thường</option>
+        </select>
+      </div>
+    </div>
     <div class="row">
       <label>Tuỳ chọn</label>
       <div class="toggles">
@@ -824,7 +954,13 @@
 
 <script>
 const $ = (s, el = document) => el.querySelector(s);
-const state = { config: {}, info: null, urls: [], mode: 'video', quality: 'best', audio: 'mp3' };
+const state = {
+  config: {}, info: null, urls: [], mode: 'video', quality: 'best', audio: 'mp3',
+  upPreset: localStorage.upPreset || '4k',
+  upProfile: localStorage.upProfile || 'auto',
+  dlAutoUpscale: localStorage.dlAutoUpscale || '',
+  dlUpscaleProfile: localStorage.dlUpscaleProfile || 'auto',
+};
 const ICON = {
   stop: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
   folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
@@ -897,11 +1033,28 @@ $('#btnPaste').onclick = async () => {
 };
 $('#btnAnalyze').onclick = analyze;
 const search = $('#search');
-['dragenter', 'dragover'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); search.classList.add('drag'); }));
-['dragleave', 'drop'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); if (ev === 'drop' || !e.relatedTarget) search.classList.remove('drag'); }));
+const VIDEO_FILE_RE = /\.(mp4|mov|mkv|webm|avi|m4v|ts|flv)$/i;
+['dragenter', 'dragover'].forEach(ev => document.addEventListener(ev, e => {
+  e.preventDefault();
+  search.classList.add('drag');
+  $('#upDropzone')?.classList.add('drag');
+}));
+['dragleave', 'drop'].forEach(ev => document.addEventListener(ev, e => {
+  e.preventDefault();
+  if (ev === 'drop' || !e.relatedTarget) {
+    search.classList.remove('drag');
+    $('#upDropzone')?.classList.remove('drag');
+  }
+}));
 document.addEventListener('drop', e => {
+  const files = [...(e.dataTransfer?.files || [])].filter(f => f.type.startsWith('video/') || VIDEO_FILE_RE.test(f.name));
+  if (files.length) {
+    showView('upscale');
+    uploadVideoFilesFromBrowser(files);
+    return;
+  }
   const text = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
-  if (text) { urlEl.value = text.trim(); autosize(); analyze(); }
+  if (text) { showView('download'); urlEl.value = text.trim(); autosize(); analyze(); }
 });
 
 let analyzing = 0;
@@ -1002,15 +1155,37 @@ function setupOptions(card, info) {
       est.innerHTML = `Âm thanh <b>${state.audio.toUpperCase() === 'BEST' ? 'gốc' : state.audio.toUpperCase()}</b>${s ? ` · khoảng <b>${fmtSize(s)}</b>` : ''}`;
     } else {
       const s = sizeFor(state.quality);
-      est.innerHTML = `Video <b>${state.quality === 'best' ? 'chất lượng cao nhất' : label(+state.quality)}</b>${s && !isPl ? ` · khoảng <b>${fmtSize(s)}</b>` : ''}`;
+      const auTxt = state.dlAutoUpscale ? ` · tự nâng nét <b>${state.dlAutoUpscale.toUpperCase()} · 60fps</b>` : '';
+      est.innerHTML = `Video <b>${state.quality === 'best' ? 'chất lượng cao nhất' : label(+state.quality)}</b>${s && !isPl ? ` · khoảng <b>${fmtSize(s)}</b>` : ''}${auTxt}`;
     }
   };
+
+  const auChips = $('#chipsAutoUpscale', card);
+  const auProfSel = $('#optUpscaleProfile', card);
+  if (auChips && auProfSel) {
+    auChips.querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x.dataset.au === state.dlAutoUpscale));
+    auProfSel.value = state.dlUpscaleProfile;
+    auProfSel.hidden = !state.dlAutoUpscale;
+    auChips.onclick = e => {
+      const b = e.target.closest('.chip'); if (!b) return;
+      state.dlAutoUpscale = b.dataset.au;
+      localStorage.dlAutoUpscale = state.dlAutoUpscale;
+      auChips.querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === b));
+      auProfSel.hidden = !state.dlAutoUpscale;
+      updateEst();
+    };
+    auProfSel.onchange = () => {
+      state.dlUpscaleProfile = auProfSel.value;
+      localStorage.dlUpscaleProfile = state.dlUpscaleProfile;
+    };
+  }
 
   $('#segMode', card).onclick = e => {
     const b = e.target.closest('button'); if (!b) return;
     state.mode = b.dataset.mode;
     card.querySelectorAll('#segMode button').forEach(x => x.classList.toggle('on', x === b));
     $('#rowQuality', card).hidden = state.mode === 'audio';
+    if ($('#rowAutoUpscale', card)) $('#rowAutoUpscale', card).hidden = state.mode === 'audio';
     $('#rowAudio', card).hidden = state.mode !== 'audio';
     $('#tgCompat', card).hidden = state.mode === 'audio';
     updateEst();
@@ -1037,6 +1212,8 @@ function setupOptions(card, info) {
       compat: $('#optCompat', card).checked, subtitles: $('#optSubs', card).checked,
       metadata: $('#optMeta', card).checked, thumbnail: $('#optMeta', card).checked,
       cookies_browser: cookies, playlist: true, playlist_items: $('#plItems', card)?.value || '',
+      auto_upscale: state.mode === 'video' ? state.dlAutoUpscale : '',
+      upscale_profile: state.dlUpscaleProfile || 'auto',
     };
     const btn = $('#btnDownload', card); btn.disabled = true;
     try {
@@ -1097,17 +1274,10 @@ function jobHtml(j) {
 }
 
 const notified = new Set();
-async function refreshJobs() {
-  let rawList;
-  try { rawList = await api('/api/jobs'); } catch { return; }
-  state.lastJobs = rawList;
-  const list = rawList.filter(j => !j.is_preview);
-  const box = $('#jobs');
-  $('#jobCount').textContent = list.length;
-  const nActive = list.filter(active).length;
-  $('#tabBadge').hidden = !nActive; $('#tabBadge').textContent = nActive;
+function paintJobList(box, list, emptyMsg, allowToast = false) {
+  if (!box) return;
   if (!list.length) {
-    box.innerHTML = `<div class="empty">${ICON.video}<div>Chưa có video nào. Dán link ở trên để bắt đầu.</div></div>`;
+    box.innerHTML = `<div class="empty">${ICON.video}<div>${emptyMsg}</div></div>`;
     return;
   }
   const seen = new Set();
@@ -1119,13 +1289,32 @@ async function refreshJobs() {
     const html = jobHtml(j);
     if (el._html !== html) { el.innerHTML = html; el._html = html; }
     if (box.children[i] !== el) box.insertBefore(el, box.children[i] || null);
-    if (j.status === 'done' && !notified.has(j.id) && el._wasActive) toast(`Đã tải xong: ${j.title}`);
-    if (!active(j)) notified.add(j.id); else el._wasActive = true;
+    if (allowToast) {
+      if (j.status === 'done' && !notified.has(j.id) && el._wasActive) toast(`Đã xong: ${j.title}`);
+      if (!active(j)) notified.add(j.id); else el._wasActive = true;
+    }
   });
   [...box.children].forEach(el => { if (!seen.has(el.dataset.id)) el.remove(); });
 }
 
-$('#jobs').onclick = async e => {
+async function refreshJobs() {
+  let rawList;
+  try { rawList = await api('/api/jobs'); } catch { return; }
+  state.lastJobs = rawList;
+  const list = rawList.filter(j => !j.is_preview);
+  $('#jobCount').textContent = list.length;
+  const nActive = list.filter(active).length;
+  $('#tabBadge').hidden = !nActive; $('#tabBadge').textContent = nActive;
+  paintJobList($('#jobs'), list, 'Chưa có video nào. Dán link ở trên hoặc chuyển sang tab "Tăng nét Video" để bắt đầu.', true);
+
+  const upList = list.filter(j => j.mode === 'upscale' || j.options?.auto_upscale);
+  const upActive = upList.filter(active).length;
+  if ($('#upJobCount')) $('#upJobCount').textContent = upList.length;
+  if ($('#upTabBadge')) { $('#upTabBadge').hidden = !upActive; $('#upTabBadge').textContent = upActive; }
+  paintJobList($('#upscaleJobs'), upList, 'Chưa có tiến trình nâng nét nào. Chọn hoặc kéo thả video từ máy ở trên để bắt đầu.', false);
+}
+
+async function onJobBoxClick(e) {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const id = b.closest('.job').dataset.id;
   try {
@@ -1144,8 +1333,11 @@ $('#jobs').onclick = async e => {
     if (b.dataset.act === 'open') await api('/api/open', { id });
   } catch (err) { toast(err.message); }
   refreshJobs();
-};
+}
+$('#jobs').onclick = onJobBoxClick;
+if ($('#upscaleJobs')) $('#upscaleJobs').onclick = onJobBoxClick;
 $('#btnClear').onclick = async () => { await api('/api/clear', {}); refreshJobs(); };
+if ($('#btnClearUp')) $('#btnClearUp').onclick = async () => { await api('/api/clear', {}); refreshJobs(); };
 $('#btnFolder').onclick = async () => {
   try { await api('/api/open', { folder: state.config.default_folder }); }
   catch (err) { toast(err.message); }
@@ -1179,8 +1371,9 @@ document.addEventListener('click', async e => {
 });
 
 /* --- Tabs --- */
-const views = { download: '#viewDownload', library: '#viewLibrary', settings: '#viewSettings' };
+const views = { download: '#viewDownload', upscale: '#viewUpscale', library: '#viewLibrary', settings: '#viewSettings' };
 function showView(name) {
+  if (!views[name]) name = 'download';
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === name));
   Object.entries(views).forEach(([k, sel]) => { $(sel).hidden = k !== name; });
   if (name === 'library') loadLibrary();
@@ -1190,6 +1383,101 @@ function showView(name) {
   if (name === 'download') urlEl.focus();
 }
 $('#tabs').onclick = e => { const b = e.target.closest('button'); if (b) { history.replaceState(null, '', b.dataset.view === 'download' ? '/' : '#' + b.dataset.view); showView(b.dataset.view); } };
+
+/* --- Tab Tăng nét Video từ máy --- */
+(function initUpscaleTab() {
+  const pChips = $('#upPresetChips'), profCards = $('#upProfileCards');
+  if (pChips) {
+    pChips.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c.dataset.upPreset === state.upPreset));
+    pChips.onclick = e => {
+      const b = e.target.closest('[data-up-preset]'); if (!b) return;
+      state.upPreset = b.dataset.upPreset;
+      localStorage.upPreset = state.upPreset;
+      pChips.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c === b));
+    };
+  }
+  if (profCards) {
+    profCards.querySelectorAll('.up-pcard').forEach(c => c.classList.toggle('on', c.dataset.upProfile === state.upProfile));
+    profCards.onclick = e => {
+      const b = e.target.closest('[data-up-profile]'); if (!b) return;
+      state.upProfile = b.dataset.upProfile;
+      localStorage.upProfile = state.upProfile;
+      profCards.querySelectorAll('.up-pcard').forEach(c => c.classList.toggle('on', c === b));
+    };
+  }
+  const btnPick = $('#btnPickLocalVideos');
+  if (btnPick) {
+    btnPick.onclick = async () => {
+      btnPick.disabled = true;
+      try {
+        const r = await api('/api/pick-videos', { initial: state.config.default_folder || '' });
+        const paths = r.paths || [];
+        if (!paths.length) return;
+        await api('/api/upscale/local', {
+          paths, preset: state.upPreset, profile: state.upProfile, target_fps: 60, save_to_library: true,
+        });
+        await refreshJobs();
+        toast(`✨ Đã đưa ${paths.length} video từ máy vào hàng chờ nâng nét ${state.upPreset.toUpperCase()} · 60fps`);
+        setTimeout(() => $('#upscaleJobs')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btnPick.disabled = false;
+      }
+    };
+  }
+  const fInp = $('#upFileInput'), btnUp = $('#btnUploadBrowserVideos');
+  if (btnUp && fInp) {
+    btnUp.onclick = () => { fInp.value = ''; fInp.click(); };
+    fInp.onchange = () => { if (fInp.files?.length) uploadVideoFilesFromBrowser([...fInp.files]); };
+  }
+})();
+
+async function uploadVideoFilesFromBrowser(files) {
+  const sBox = $('#upStreamBox'), sLbl = $('#upStreamLabel'), sPct = $('#upStreamPct'), sFill = $('#upStreamFill');
+  let started = 0;
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    if (sBox) {
+      sBox.hidden = false;
+      sLbl.textContent = `Đang tải lên (${i + 1}/${files.length}): ${file.name}`;
+      sPct.textContent = '0%';
+      sFill.style.width = '0%';
+    }
+    try {
+      await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const url = `/api/upscale/upload?name=${encodeURIComponent(file.name)}&preset=${encodeURIComponent(state.upPreset)}&profile=${encodeURIComponent(state.upProfile)}&target_fps=60`;
+        xhr.open('POST', url);
+        xhr.setRequestHeader('X-Studio', '1');
+        xhr.upload.onprogress = ev => {
+          if (ev.lengthComputable && sPct && sFill) {
+            const pct = Math.min(100, Math.round(ev.loaded / ev.total * 100));
+            sPct.textContent = pct + '%';
+            sFill.style.width = pct + '%';
+          }
+        };
+        xhr.onload = () => {
+          let payload = {};
+          try { payload = JSON.parse(xhr.responseText || '{}'); } catch {}
+          if (xhr.status >= 200 && xhr.status < 300) resolve(payload);
+          else reject(new Error(payload.error || `Lỗi tải lên (${xhr.status})`));
+        };
+        xhr.onerror = () => reject(new Error('Mất kết nối khi tải video lên'));
+        xhr.send(file);
+      });
+      started++;
+      await refreshJobs();
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+  if (sBox) sBox.hidden = true;
+  if (started) {
+    toast(`✨ Đã tải lên & bắt đầu nâng nét ${started} video (${state.upPreset.toUpperCase()} · 60fps)`);
+    setTimeout(() => $('#upscaleJobs')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+  }
+}
 
 /* --- Hộp thoại --- */
 const modal = $('#modal'), modalBox = $('#modalBox');
@@ -1674,14 +1962,19 @@ async function openInpaintStudio({ path = '', jobId = '', name = 'Video' }) {
   };
 }
 
-async function triggerQuickUpscale({ path = '', jobId = '', preset = '4k', btn = null }) {
+async function triggerQuickUpscale({ path = '', jobId = '', preset = '4k', profile = '', btn = null }) {
   if (btn) btn.disabled = true;
+  const prof = profile || $('#libProfile')?.value || 'auto';
   try {
-    await api('/api/upscale/start', { path, job_id: jobId, preset, target_fps: 60 });
-    showView('download');
+    await api('/api/upscale/start', { path, job_id: jobId, preset, profile: prof, target_fps: 60 });
     await refreshJobs();
-    toast(`✨ Đang nâng nét ${preset.toUpperCase()} · 60fps bằng GPU — xem tiến độ ở Danh sách tải`);
-    setTimeout(() => $('#jobs')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+    toast(`✨ Đang nâng nét ${preset.toUpperCase()} · 60fps bằng GPU — xem tiến độ ở tab Tăng nét Video / Danh sách tải`);
+    if (!$('#viewDownload').hidden) {
+      setTimeout(() => $('#jobs')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+    } else {
+      showView('upscale');
+      setTimeout(() => $('#upscaleJobs')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+    }
   } catch (err) {
     toast(err.message);
   } finally {

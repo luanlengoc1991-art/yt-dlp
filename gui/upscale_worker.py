@@ -33,6 +33,51 @@ _MODEL_CACHE: dict = {}
 _ENC_CACHE: dict[str, list[str]] = {}
 _WARP_GRID_CACHE: dict[tuple, torch.Tensor] = {}
 
+# Khóa cứng 2 công thức nâng nét chuẩn:
+# 1. 'human': khóa 100% bộ tham số vàng (Studio 1.8.3) bảo vệ cấu trúc khuôn mặt, môi, răng và khẩu hình 60fps tự nhiên.
+# 2. 'general': công thức chuẩn sắc nét đa dụng cho video thường (phong cảnh, flycam, sản phẩm, kiến trúc, B-roll).
+UPSCALE_PROFILES: dict[str, dict] = {
+    'human': {
+        'name': 'human',
+        'label': 'Khóa Người',
+        'dni_weight': 0.78,
+        'fidelity_strength': 0.86,
+        'low_drift_suppress': 0.80,
+        'micro_edge_boost': 0.08,
+        'hf_clamp': 0.15,
+        'stab_thresh': 0.030,
+        'stab_weight': 0.16,
+        'rife_scales': (4.0, 2.0, 1.0, 1.0, 1.0),
+        'rife_ensemble': True,
+        'disocc_start': 0.13,
+        'disocc_span': 0.15,
+        'cont_prior_gain': 0.75,
+    },
+    'general': {
+        'name': 'general',
+        'label': 'Video thường',
+        'dni_weight': 0.84,
+        'fidelity_strength': 0.90,
+        'low_drift_suppress': 0.76,
+        'micro_edge_boost': 0.10,
+        'hf_clamp': 0.17,
+        'stab_thresh': 0.022,
+        'stab_weight': 0.11,
+        'rife_scales': (4.0, 2.0, 1.0, 1.0, 1.0),
+        'rife_ensemble': True,
+        'disocc_start': 0.13,
+        'disocc_span': 0.15,
+        'cont_prior_gain': 0.75,
+    },
+}
+
+
+def get_upscale_profile(profile: str | dict | None = 'human') -> dict:
+    if isinstance(profile, dict):
+        return profile
+    key = str(profile or 'human').lower().strip()
+    return dict(UPSCALE_PROFILES['general'] if key == 'general' else UPSCALE_PROFILES['human'])
+
 
 def emit(stage: str, percent: float | None = None, **extra):
     payload = {'stage': stage, **extra}
@@ -214,16 +259,31 @@ def detect_pulldown_and_true_times(thumb_diffs: np.ndarray, in_fps: float) -> di
     }
 
 
-def prescan_video_cadence(ffmpeg_bin: str, video_path: str, in_fps: float) -> dict:
-    """Quét nhanh bản thu nhỏ 160x90 (~0.3s, chỉ tốn 43 KB RAM) để lập lịch khử dập khung pulldown."""
-    tw, th = 160, 90
+def prescan_video_cadence(
+    ffmpeg_bin: str,
+    video_path: str,
+    in_fps: float,
+    is_vfr: bool = False,
+    fps_rational: str = '',
+    in_w: int = 1280,
+    in_h: int = 720,
+) -> dict:
+    """Quét nhanh bản thu nhỏ (~0.3s, chỉ tốn 43 KB RAM) theo đúng chiều dọc/ngang để lập lịch khử dập pulldown."""
+    if in_h > in_w * 1.15:
+        tw, th = 90, 160
+    elif abs(in_w - in_h) <= max(in_w, in_h) * 0.15:
+        tw, th = 128, 128
+    else:
+        tw, th = 160, 90
     tbytes = tw * th * 3
     cmd = [
         ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
         '-i', video_path,
         '-vf', f'scale={tw}:{th}:flags=fast_bilinear',
-        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
     ]
+    if is_vfr and fps_rational:
+        cmd += ['-r', fps_rational]
+    cmd += ['-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
     diffs: list[float] = []
     prev_arr: np.ndarray | None = None
@@ -244,6 +304,209 @@ def prescan_video_cadence(ffmpeg_bin: str, video_path: str, in_fps: float) -> di
     if not diffs:
         return detect_pulldown_and_true_times(np.zeros(0, dtype=np.float32), in_fps)
     return detect_pulldown_and_true_times(np.array(diffs, dtype=np.float32), in_fps)
+
+
+# ---------------------------------------------------------------- Nhận Diện Khuôn Mặt Tự Động (MTCNN 3-Tầng Nhẹ <2 MB)
+class _FacePNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 10, 3)
+        self.prelu1 = nn.PReLU(10)
+        self.pool1 = nn.MaxPool2d(2, 2, ceil_mode=True)
+        self.conv2 = nn.Conv2d(10, 16, 3)
+        self.prelu2 = nn.PReLU(16)
+        self.conv3 = nn.Conv2d(16, 32, 3)
+        self.prelu3 = nn.PReLU(32)
+        self.conv4_1 = nn.Conv2d(32, 2, 1)
+        self.conv4_2 = nn.Conv2d(32, 4, 1)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self.pool1(self.prelu1(self.conv1(x)))
+        x = self.prelu2(self.conv2(x))
+        x = self.prelu3(self.conv3(x))
+        return F.softmax(self.conv4_1(x), dim=1), self.conv4_2(x)
+
+
+class _FaceRNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 28, 3)
+        self.prelu1 = nn.PReLU(28)
+        self.pool1 = nn.MaxPool2d(3, 2, ceil_mode=True)
+        self.conv2 = nn.Conv2d(28, 48, 3)
+        self.prelu2 = nn.PReLU(48)
+        self.pool2 = nn.MaxPool2d(3, 2, ceil_mode=True)
+        self.conv3 = nn.Conv2d(48, 64, 2)
+        self.prelu3 = nn.PReLU(64)
+        self.dense4 = nn.Linear(576, 128)
+        self.prelu4 = nn.PReLU(128)
+        self.dense5_1 = nn.Linear(128, 2)
+        self.dense5_2 = nn.Linear(128, 4)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self.pool1(self.prelu1(self.conv1(x)))
+        x = self.pool2(self.prelu2(self.conv2(x)))
+        x = self.prelu3(self.conv3(x))
+        x = x.permute(0, 3, 2, 1).contiguous().view(x.shape[0], -1)
+        x = self.prelu4(self.dense4(x))
+        return F.softmax(self.dense5_1(x), dim=1), self.dense5_2(x)
+
+
+class _FaceONet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 32, 3)
+        self.prelu1 = nn.PReLU(32)
+        self.pool1 = nn.MaxPool2d(3, 2, ceil_mode=True)
+        self.conv2 = nn.Conv2d(32, 64, 3)
+        self.prelu2 = nn.PReLU(64)
+        self.pool2 = nn.MaxPool2d(3, 2, ceil_mode=True)
+        self.conv3 = nn.Conv2d(64, 64, 3)
+        self.prelu3 = nn.PReLU(64)
+        self.pool3 = nn.MaxPool2d(2, 2, ceil_mode=True)
+        self.conv4 = nn.Conv2d(64, 128, 2)
+        self.prelu4 = nn.PReLU(128)
+        self.dense5 = nn.Linear(1152, 256)
+        self.prelu5 = nn.PReLU(256)
+        self.dense6_1 = nn.Linear(256, 2)
+        self.dense6_2 = nn.Linear(256, 4)
+        self.dense6_3 = nn.Linear(256, 10)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = self.pool1(self.prelu1(self.conv1(x)))
+        x = self.pool2(self.prelu2(self.conv2(x)))
+        x = self.pool3(self.prelu3(self.conv3(x)))
+        x = self.prelu4(self.conv4(x))
+        x = x.permute(0, 3, 2, 1).contiguous().view(x.shape[0], -1)
+        x = self.prelu5(self.dense5(x))
+        return F.softmax(self.dense6_1(x), dim=1), self.dense6_2(x), self.dense6_3(x)
+
+
+def _load_face_detector(weights_dir: Path | None) -> tuple[_FacePNet, _FaceRNet, _FaceONet] | None:
+    if weights_dir is None:
+        return None
+    p_p, r_p, o_p = weights_dir / 'pnet.pt', weights_dir / 'rnet.pt', weights_dir / 'onet.pt'
+    if not (p_p.is_file() and r_p.is_file() and o_p.is_file()):
+        return None
+    key = ('mtcnn_cpu', str(weights_dir))
+    if key in _MODEL_CACHE:
+        return _MODEL_CACHE[key]
+    with contextlib.suppress(Exception):
+        pnet = _FacePNet().eval()
+        pnet.load_state_dict(torch.load(p_p, map_location='cpu', weights_only=True))
+        rnet = _FaceRNet().eval()
+        rnet.load_state_dict(torch.load(r_p, map_location='cpu', weights_only=True))
+        onet = _FaceONet().eval()
+        onet.load_state_dict(torch.load(o_p, map_location='cpu', weights_only=True))
+        _MODEL_CACHE[key] = (pnet, rnet, onet)
+        return _MODEL_CACHE[key]
+    return None
+
+
+@torch.inference_mode()
+def detect_max_face_confidence(sample_frames: list[np.ndarray], weights_dir: Path | None = None) -> float:
+    """Trả về xác suất khuôn mặt cao nhất [0..1] qua các khung mẫu (~25ms tổng cộng trên CPU)."""
+    if not sample_frames:
+        return 0.0
+    nets = _load_face_detector(weights_dir)
+    if nets is None:
+        return 0.0
+    pnet, rnet, onet = nets
+    best_conf = 0.0
+    for rgb_u8 in sample_frames:
+        if rgb_u8 is None or rgb_u8.ndim != 3 or rgb_u8.shape[2] < 3:
+            continue
+        h, w = rgb_u8.shape[:2]
+        sc0 = 420.0 / max(1, h, w)
+        t = torch.from_numpy(np.ascontiguousarray(rgb_u8[:, :, :3])).permute(2, 0, 1).unsqueeze(0).float()
+        t = F.interpolate(t, size=(max(32, round(h * sc0)), max(32, round(w * sc0))), mode='area')
+        im_norm = (t - 127.5) * 0.0078125
+        _, _, sh, sw = im_norm.shape
+        boxes = []
+        scale = 1.0
+        while min(sh, sw) * scale >= 20:
+            hs, ws = max(12, math.ceil(sh * scale)), max(12, math.ceil(sw * scale))
+            im_y = F.interpolate(im_norm, size=(hs, ws), mode='area').permute(0, 1, 3, 2)
+            probs, reg = pnet(im_y)
+            pmap = probs[0, 1]
+            ix, iy = torch.where(pmap > 0.60)
+            if ix.numel() > 0:
+                cell = 12.0 / scale
+                x1 = (ix.float() * 2.0) / scale + reg[0, 0, ix, iy] * cell
+                y1 = (iy.float() * 2.0) / scale + reg[0, 1, ix, iy] * cell
+                x2 = (ix.float() * 2.0 + 12.0) / scale + reg[0, 2, ix, iy] * cell
+                y2 = (iy.float() * 2.0 + 12.0) / scale + reg[0, 3, ix, iy] * cell
+                boxes.append(torch.stack([x1, y1, x2, y2, pmap[ix, iy]], dim=1))
+            scale *= 0.709
+        if not boxes:
+            continue
+        b = torch.cat(boxes, dim=0)
+        side = torch.maximum(b[:, 2] - b[:, 0], b[:, 3] - b[:, 1])
+        cx, cy = (b[:, 0] + b[:, 2]) * 0.5, (b[:, 1] + b[:, 3]) * 0.5
+        b[:, 0], b[:, 1], b[:, 2], b[:, 3] = cx - side * 0.5, cy - side * 0.5, cx + side * 0.5, cy + side * 0.5
+        b = b[b[:, 4].argsort(descending=True)[:96]]
+        r_crops = []
+        valid_b = []
+        for row in b:
+            x1, y1, x2, y2 = max(0, int(row[0])), max(0, int(row[1])), min(sw, int(row[2])), min(sh, int(row[3]))
+            if x2 - x1 >= 12 and y2 - y1 >= 12:
+                r_crops.append(F.interpolate(im_norm[:, :, y1:y2, x1:x2], size=(24, 24), mode='area').permute(0, 1, 3, 2))
+                valid_b.append((x1, y1, x2, y2))
+        if not r_crops:
+            continue
+        rp, _ = rnet(torch.cat(r_crops, dim=0))
+        keep = torch.where(rp[:, 1] > 0.70)[0]
+        if keep.numel() == 0:
+            continue
+        o_crops = [
+            F.interpolate(im_norm[:, :, valid_b[idx][1]:valid_b[idx][3], valid_b[idx][0]:valid_b[idx][2]], size=(48, 48), mode='area').permute(0, 1, 3, 2)
+            for idx in keep[:32].tolist()
+        ]
+        op, _, _ = onet(torch.cat(o_crops, dim=0))
+        conf = float(op[:, 1].max().item())
+        if conf > best_conf:
+            best_conf = conf
+        if best_conf >= 0.88:
+            return best_conf
+    return best_conf
+
+
+def sample_video_frames(ffmpeg_bin: str, video_path: str, duration: float, in_w: int, in_h: int) -> list[np.ndarray]:
+    """Lấy tối đa 5 khung hình đại diện rải đều khắp video (~0.1s) để nhận diện có người hay video thường."""
+    sc = min(1.0, 420.0 / max(1, in_w, in_h))
+    sw = max(32, round(in_w * sc / 2) * 2)
+    sh = max(32, round(in_h * sc / 2) * 2)
+    nbytes = sw * sh * 3
+    dur = max(0.0, float(duration or 0.0))
+    stamps = [0.0] if dur < 1.2 else [round(dur * r, 2) for r in (0.12, 0.32, 0.52, 0.72, 0.88)]
+    frames: list[np.ndarray] = []
+    for ts in stamps:
+        cmd = [
+            ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+            *(['-ss', f'{ts:.2f}'] if ts > 0 else []),
+            '-i', video_path,
+            '-frames:v', '1',
+            '-vf', f'scale={sw}:{sh}:flags=fast_bilinear',
+            '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
+        ]
+        r = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
+        if r.returncode == 0 and r.stdout and len(r.stdout) >= nbytes:
+            frames.append(np.frombuffer(r.stdout[:nbytes], dtype=np.uint8).reshape(sh, sw, 3).copy())
+    return frames
+
+
+def resolve_profile_choice(
+    requested: str | None,
+    sample_frames: list[np.ndarray] | None = None,
+    weights_dir: Path | None = None,
+) -> str:
+    req = str(requested or 'auto').lower().strip()
+    if req in ('human', 'person', 'portrait', 'face'):
+        return 'human'
+    if req in ('general', 'normal', 'standard', 'scenery'):
+        return 'general'
+    conf = detect_max_face_confidence(sample_frames or [], weights_dir=weights_dir)
+    return 'human' if conf >= 0.80 else 'general'
 
 
 # ---------------------------------------------------------------- Mạng AI Tăng Nét (SRVGGNetCompact)
@@ -359,10 +622,18 @@ def fidelity_blend(
     bicubic_base: torch.Tensor,
     out_h: int,
     out_w: int,
-    strength: float = 0.86,
+    strength: float | None = None,
+    profile: str | dict = 'human',
 ) -> torch.Tensor:
-    """Khóa cấu trúc gốc (0% biến dạng, tự nhiên như máy quay thật): chỉ lấy chi tiết cạnh tần số cao
-    mềm mại từ AI, loại bỏ trôi cấu trúc/màu sắc tần số thấp để khuôn mặt, môi, răng giữ nguyên 100%."""
+    """Khóa cấu trúc gốc (0% biến dạng, tự nhiên như máy quay thật):
+    - profile='human': khóa cứng bộ tham số bảo vệ mặt, môi, răng (strength=0.86, drift=0.80, micro=0.08, clamp=0.15).
+    - profile='general': nâng độ nét vi mô cho phong cảnh/sản phẩm mà vẫn chống bệt/viền giả (0% trôi cấu trúc)."""
+    prof = get_upscale_profile(profile)
+    s_val = float(prof['fidelity_strength'] if strength is None else strength)
+    drift_k = float(prof['low_drift_suppress'])
+    micro_k = float(prof['micro_edge_boost'])
+    clamp_k = float(prof['hf_clamp'])
+
     base = bicubic_base
     if base.shape[-2:] != (out_h, out_w):
         base = F.interpolate(base, size=(out_h, out_w), mode='bicubic', align_corners=False)
@@ -376,27 +647,31 @@ def fidelity_blend(
     diff = sr - base
     low_drift = F.avg_pool2d(F.pad(diff, (4, 4, 4, 4), mode='replicate'), kernel_size=9, stride=1)
     micro_edge = sr - F.avg_pool2d(F.pad(sr, (1, 1, 1, 1), mode='replicate'), kernel_size=3, stride=1)
-    hf_detail = (diff - 0.80 * low_drift) + 0.08 * micro_edge
-    hf_clamped = torch.tanh(hf_detail / 0.15) * 0.15
-    return (base + strength * hf_clamped).clamp(0.0, 1.0)
+    hf_detail = (diff - drift_k * low_drift) + micro_k * micro_edge
+    hf_clamped = torch.tanh(hf_detail / clamp_k) * clamp_k
+    return (base + s_val * hf_clamped).clamp(0.0, 1.0)
 
 
 def temporal_stabilize_keyframe(
     prev_hr: torch.Tensor | None,
     curr_hr: torch.Tensor,
     next_hr: torch.Tensor | None,
+    profile: str | dict = 'human',
 ) -> torch.Tensor:
     """Khử rung/nhấp nháy vi mô (Temporal Bilateral Micro-Stabilizer) trên da mặt, răng và nền tĩnh
-    giữa các keyframe, nhưng giữ nguyên 100% độ sắc bén cho chuyển động môi/mắt nhanh (diff >= 0.03)."""
+    giữa các keyframe, nhưng giữ nguyên 100% độ sắc bén cho chuyển động môi/mắt nhanh."""
+    prof = get_upscale_profile(profile)
+    thresh = float(prof['stab_thresh'])
+    weight = float(prof['stab_weight'])
     out = curr_hr
     w_sum = torch.zeros_like(curr_hr)
     acc = torch.zeros_like(curr_hr)
     if prev_hr is not None:
-        w_p = ((0.030 - (curr_hr - prev_hr).abs()) / 0.030).clamp(0.0, 1.0) * 0.16
+        w_p = ((thresh - (curr_hr - prev_hr).abs()) / thresh).clamp(0.0, 1.0) * weight
         w_sum = w_sum + w_p
         acc = acc + prev_hr * w_p
     if next_hr is not None:
-        w_n = ((0.030 - (curr_hr - next_hr).abs()) / 0.030).clamp(0.0, 1.0) * 0.16
+        w_n = ((thresh - (curr_hr - next_hr).abs()) / thresh).clamp(0.0, 1.0) * weight
         w_sum = w_sum + w_n
         acc = acc + next_hr * w_n
     return (out * (1.0 - w_sum) + acc).clamp(0.0, 1.0)
@@ -612,6 +887,60 @@ def load_rife_model(weight_path: Path, device: torch.device, use_fp16: bool = Tr
 
 
 # ---------------------------------------------------------------- FFmpeg Probe & Hardware Encoder
+def _safe_rate_float(rate_str: str | None) -> float:
+    if not rate_str:
+        return 0.0
+    s = str(rate_str).strip()
+    if '/' in s:
+        n_s, d_s = s.split('/', 1)
+        try:
+            num, den = float(n_s), float(d_s)
+        except ValueError:
+            return 0.0
+        return (num / den) if (num > 0 and den > 0) else 0.0
+    try:
+        val = float(s)
+        return val if val > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def normalize_stream_fps(avg_rate_str: str | None, r_rate_str: str | None) -> tuple[float, str, bool]:
+    """Chuẩn hóa FPS cho mọi video MXH (TikTok/Facebook/WebM '0/0' và video điện thoại VFR '90000/1')."""
+    avg_fps = _safe_rate_float(avg_rate_str)
+    r_fps = _safe_rate_float(r_rate_str)
+    avg_ok = 5.0 <= avg_fps <= 125.0
+    r_ok = 5.0 <= r_fps <= 125.0
+
+    is_vfr = bool(
+        avg_ok and r_fps > 1.0
+        and (r_fps > avg_fps * 1.15 or abs(r_fps - avg_fps) > 1.5),
+    )
+
+    if avg_ok:
+        fps = avg_fps
+        raw_rat = str(avg_rate_str).strip()
+    elif r_ok:
+        fps = r_fps
+        raw_rat = str(r_rate_str).strip()
+    else:
+        return 30.0, '30/1', bool(r_fps > 125.0)
+
+    if is_vfr or '/' not in raw_rat or _safe_rate_float(raw_rat) <= 0:
+        num = max(1, round(fps * 1000))
+        g = math.gcd(num, 1000)
+        raw_rat = f'{num // g}/{1000 // g}'
+    return fps, raw_rat, is_vfr
+
+
+def choose_audio_encode_args(audio_codec: str | None) -> list[str]:
+    """Giữ nguyên âm thanh gốc (-c:a copy) cho AAC/MP3/ALAC; tự chuyển sang AAC 192k cho Opus/Vorbis/PCM khi đóng gói MP4."""
+    codec = (audio_codec or '').lower().strip()
+    if codec in ('aac', 'mp3', 'alac'):
+        return ['-c:a', 'copy']
+    return ['-c:a', 'aac', '-b:a', '192k']
+
+
 def probe_video(ffprobe_bin: str, video_path: str) -> dict:
     cmd = [
         ffprobe_bin, '-v', 'error', '-print_format', 'json',
@@ -642,27 +971,21 @@ def probe_video(ffprobe_bin: str, video_path: str) -> dict:
     if abs(rot) % 180 == 90:
         w, h = h, w
 
-    rate_str = vstream.get('avg_frame_rate') or vstream.get('r_frame_rate') or '30/1'
-    if '/' in rate_str:
-        num, den = rate_str.split('/', 1)
-        fps = float(num) / max(1.0, float(den))
-    else:
-        fps = float(rate_str or 30.0)
-    if fps <= 1.0 or fps > 240.0:
-        fps = 30.0
-        rate_str = '30/1'
+    fps, rate_str, is_vfr = normalize_stream_fps(vstream.get('avg_frame_rate'), vstream.get('r_frame_rate'))
     dur = float(vstream.get('duration') or (info.get('format') or {}).get('duration') or 0.0)
     nb_frames = int(vstream.get('nb_frames') or 0)
-    if nb_frames <= 0 and dur > 0:
+    if (nb_frames <= 0 or is_vfr) and dur > 0:
         nb_frames = max(1, round(dur * fps))
     return {
         'width': w,
         'height': h,
         'fps': fps,
         'fps_rational': rate_str,
+        'is_vfr': is_vfr,
         'duration': dur,
         'nb_frames': nb_frames,
         'has_audio': bool(astream),
+        'audio_codec': (astream.get('codec_name') or '').lower() if astream else '',
     }
 
 
@@ -718,18 +1041,29 @@ def process_video_upscale(
     target_fps: int = 60,
     device_str: str = 'auto',
     fp16: bool = True,
+    profile: str = 'auto',
 ) -> dict:
     t0 = time.perf_counter()
     preset_norm = '2k' if str(preset).lower() == '2k' else '4k'
     meta = probe_video(ffprobe_bin, video_path)
     in_w, in_h = meta['width'], meta['height']
     in_fps = meta['fps']
+    is_vfr = bool(meta.get('is_vfr'))
     est_in_frames = max(1, meta['nb_frames'] or round(meta['duration'] * in_fps))
 
     out_w, out_h = compute_target_dims(in_w, in_h, preset_norm)
     fps_plan = plan_output_fps(in_fps, meta['fps_rational'], target_fps=target_fps)
     out_fps = fps_plan['out_fps']
     do_interp = fps_plan['interpolate']
+
+    profile_req = str(profile or 'auto').lower().strip()
+    if profile_req in ('human', 'general'):
+        resolved_profile_name = profile_req
+    else:
+        emit('Đang nhận diện nội dung video (Người / Video thường)…', 1.2)
+        samples = sample_video_frames(ffmpeg_bin, video_path, meta['duration'], in_w, in_h)
+        resolved_profile_name = resolve_profile_choice('auto', sample_frames=samples, weights_dir=weights_dir)
+    prof_cfg = get_upscale_profile(resolved_profile_name)
 
     device, auto_half = select_device(device_str)
     use_half = bool(fp16 and auto_half)
@@ -740,16 +1074,22 @@ def process_video_upscale(
     sr_weight = weights_dir / sr_name
     dni_weight_path = (weights_dir / dni_name) if dni_name else None
 
-    tag_label = f'{preset_norm.upper()} · {round(out_fps)}fps'
+    tag_label = f'{preset_norm.upper()} · {round(out_fps)}fps · {prof_cfg["label"]}'
     cadence = None
     if do_interp:
-        emit('Đang phân tích nhịp khung hình & chống dập…', 2.0)
-        cadence = prescan_video_cadence(ffmpeg_bin, video_path, in_fps)
+        emit(f'Đang phân tích nhịp khung hình & chống dập ({prof_cfg["label"]})…', 2.2)
+        cadence = prescan_video_cadence(
+            ffmpeg_bin, video_path, in_fps,
+            is_vfr=is_vfr, fps_rational=meta['fps_rational'], in_w=in_w, in_h=in_h,
+        )
         if cadence['total_in'] > 2:
             est_in_frames = len(cadence['keep_indices'])
 
     emit('Đang nạp model AI GPU…', 4.0)
-    sr_model = load_srvgg_model(sr_weight, device, use_fp16=use_half, dni_path=dni_weight_path, dni_weight=0.78)
+    sr_model = load_srvgg_model(
+        sr_weight, device, use_fp16=use_half,
+        dni_path=dni_weight_path, dni_weight=float(prof_cfg['dni_weight']),
+    )
     rife_model = load_rife_model(weights_dir / 'rife426.pth', device, use_fp16=use_half) if do_interp else None
 
     # Quyết định kích thước lô & chế độ chia ô theo VRAM thực tế để đạt FPS cao nhất mà không tràn bộ nhớ
@@ -766,7 +1106,8 @@ def process_video_upscale(
             batch_size = 2
 
     # 3 tầng tinh chỉnh ở full độ phân giải luồng giúp môi, răng, lưỡi và mí mắt khớp đến sub-pixel
-    rife_scales = (4.0, 2.0, 1.0, 1.0, 1.0)
+    rife_scales = tuple(prof_cfg['rife_scales'])
+    rife_ensemble = bool(prof_cfg['rife_ensemble'])
     frame_bytes_in = in_w * in_h * 3
     enc_opts = pick_h264_encoder(ffmpeg_bin, preset=preset_norm)
 
@@ -791,8 +1132,11 @@ def process_video_upscale(
     dec_cmd = [
         ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
         '-i', video_path,
-        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
     ]
+    if is_vfr and meta.get('fps_rational'):
+        dec_cmd += ['-r', meta['fps_rational']]
+    dec_cmd += ['-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']
+
     enc_cmd = [
         ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
         '-f', 'rawvideo', '-pix_fmt', 'rgb24',
@@ -801,7 +1145,8 @@ def process_video_upscale(
         '-i', '-',
     ]
     if meta['has_audio']:
-        enc_cmd += ['-i', video_path, '-map', '0:v:0', '-map', '1:a:0?', '-c:a', 'copy']
+        audio_args = choose_audio_encode_args(meta.get('audio_codec'))
+        enc_cmd += ['-i', video_path, '-map', '0:v:0', '-map', '1:a:0?', *audio_args]
     else:
         enc_cmd += ['-map', '0:v:0']
     enc_cmd += [*enc_opts, '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-y', str(tmp_out)]
@@ -907,7 +1252,7 @@ def process_video_upscale(
                             out_f = rife_model.interpolate(
                                 prev_hr, curr_hr, prev_pad, curr_pad, prev_feat, curr_feat,
                                 flow_down=flow_down, timestep=alpha, scale_list=rife_scales,
-                                ensemble=True,
+                                ensemble=rife_ensemble,
                             )
                     write_q.put(_to_u8_cpu(out_f))
                     out_frames += 1
@@ -922,7 +1267,7 @@ def process_video_upscale(
                     mid_hr = rife_model.interpolate(
                         prev_hr, curr_hr, prev_pad, curr_pad, prev_feat, curr_feat,
                         flow_down=flow_down, timestep=0.5, scale_list=rife_scales,
-                        ensemble=True,
+                        ensemble=rife_ensemble,
                     )
                 write_q.put(_to_u8_cpu(mid_hr))
                 out_frames += 1
@@ -958,7 +1303,7 @@ def process_video_upscale(
                     use_tiling = True
                     sr_raw = infer_srvgg_tiled(sr_model, lr, tile=448, overlap=36)
 
-                hr_batch = fidelity_blend(sr_raw, base, out_h=out_h, out_w=out_w)
+                hr_batch = fidelity_blend(sr_raw, base, out_h=out_h, out_w=out_w, profile=prof_cfg)
 
                 for b_i in range(hr_batch.shape[0]):
                     next_raw = hr_batch[b_i:b_i + 1].contiguous()
@@ -971,7 +1316,7 @@ def process_video_upscale(
                             else None
                         )
                         n_ref = next_raw if not is_scene_cut(stab_curr_raw, next_raw) else None
-                        _emit_keyframe(temporal_stabilize_keyframe(p_ref, stab_curr_raw, n_ref))
+                        _emit_keyframe(temporal_stabilize_keyframe(p_ref, stab_curr_raw, n_ref, profile=prof_cfg))
                         stab_prev_raw = stab_curr_raw
                         stab_curr_raw = next_raw
 
@@ -989,7 +1334,7 @@ def process_video_upscale(
                     if (stab_prev_raw is not None and not is_scene_cut(stab_prev_raw, stab_curr_raw))
                     else None
                 )
-                _emit_keyframe(temporal_stabilize_keyframe(p_ref, stab_curr_raw, None))
+                _emit_keyframe(temporal_stabilize_keyframe(p_ref, stab_curr_raw, None, profile=prof_cfg))
 
             if use_cadence_schedule and prev_hr is not None:
                 while out_m < target_out_frames:
@@ -1021,6 +1366,8 @@ def process_video_upscale(
         'ok': True,
         'output': str(out_file),
         'preset': preset_norm,
+        'profile': resolved_profile_name,
+        'profile_requested': profile_req,
         'in_width': in_w,
         'in_height': in_h,
         'out_width': out_w,
@@ -1058,6 +1405,7 @@ def main():
         target_fps=int(spec.get('target_fps') or 60),
         device_str=spec.get('device') or 'auto',
         fp16=bool(spec.get('fp16', True)),
+        profile=spec.get('profile') or 'auto',
     )
 
 

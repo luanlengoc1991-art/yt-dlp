@@ -269,6 +269,55 @@ def pick_folder(initial=''):
     return r.stdout.decode('utf-8', 'replace').strip()
 
 
+def pick_videos(initial=''):
+    """Mở hộp chọn 1 hoặc nhiều file video trên Windows / macOS. Trả về danh sách đường dẫn tuyệt đối."""
+    if sys.platform == 'darwin':
+        loc = ''
+        if initial and os.path.isdir(str(initial)):
+            esc = str(initial).replace('\\', '\\\\').replace('"', '\\"')
+            loc = f' default location (POSIX file "{esc}")'
+        script = (
+            'set theFiles to (choose file of type {"public.movie", "mp4", "mov", "mkv", "webm", "avi", "m4v"}'
+            f' with prompt "Chọn video từ máy để nâng nét AI 2K/4K"{loc} with multiple selections allowed)\n'
+            'set outList to {}\n'
+            'repeat with f in theFiles\n'
+            '  set end of outList to POSIX path of f\n'
+            'end repeat\n'
+            'set AppleScript\'s text item delimiters to linefeed\n'
+            'return outList as text'
+        )
+        try:
+            r = subprocess.run(['osascript', '-e', script], capture_output=True, timeout=900)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if r.returncode != 0:
+            return []
+        raw = r.stdout.decode('utf-8', 'replace').splitlines()
+        return [p.strip() for p in raw if p.strip() and os.path.isfile(p.strip())]
+
+    if sys.platform != 'win32':
+        return []
+    init_escaped = str(initial or '').replace('\'', '\'\'')
+    script = '; '.join([
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+        '$d = New-Object System.Windows.Forms.OpenFileDialog',
+        '$d.Title = \'Chọn video từ máy để nâng nét AI 2K/4K · 60fps\'',
+        '$d.Multiselect = $true',
+        '$d.Filter = \'Video (*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v;*.ts;*.flv)|*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v;*.ts;*.flv|Tất cả file (*.*)|*.*\'',
+        f'if (Test-Path -LiteralPath \'{init_escaped}\') {{ $d.InitialDirectory = \'{init_escaped}\' }}',
+        '$owner = New-Object System.Windows.Forms.Form -Property @{TopMost = $true; ShowInTaskbar = $false}',
+        'if ($d.ShowDialog($owner) -eq \'OK\') { $d.FileNames | ForEach-Object { Write-Output $_ } }',
+    ])
+    try:
+        r = subprocess.run(['powershell', '-NoProfile', '-STA', '-Command', script], capture_output=True,
+                           timeout=900, creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    raw = r.stdout.decode('utf-8', 'replace').splitlines()
+    return [p.strip() for p in raw if p.strip() and os.path.isfile(p.strip())]
+
+
 # ---------------------------------------------------------------- Khởi động cùng máy (Windows / macOS)
 RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 RUN_NAME = 'yt-dlp Studio'

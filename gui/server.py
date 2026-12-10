@@ -411,7 +411,8 @@ REMOTE_HOST = (config.get('remote_hostname') or '').lower()
 AUTH_COOKIE = 'studio_auth'
 # Những thao tác chỉ làm được ngay trên máy tính, không làm được qua web
 LOCAL_ONLY = {'/api/open', '/api/library/reveal', '/api/settings', '/api/settings/password',
-              '/api/settings/autostart', '/api/quit', '/api/update/restart', '/api/pick-folder'}
+              '/api/settings/autostart', '/api/quit', '/api/update/restart', '/api/pick-folder',
+              '/api/pick-videos', '/api/upscale/local'}
 MAX_CONCURRENT_LIMIT = 50  # số video tải cùng lúc tối đa
 MAX_LINKS = 500  # số link tối đa mỗi lần dán
 login_failures = []
@@ -622,6 +623,12 @@ def on_progress(job, d):
         fields.update(status='downloading', percent=percent, speed=d.get('speed'),
                       eta=d.get('eta'), downloaded=done, total=total)
     elif d['status'] == 'finished':
+        fn = d.get('filename')
+        if fn and os.path.isfile(fn) and Path(fn).suffix.lower() in (manager.VIDEO_EXTS | manager.AUDIO_EXTS):
+            with jobs_lock:
+                job.setdefault('_files', {}).setdefault(info.get('id') or fn, fn)
+            if not job.get('filepath'):
+                fields['filepath'] = fn
         fields.update(status='processing', percent=100, speed=None, eta=None)
     update_job(job, **fields)
 
@@ -686,13 +693,18 @@ def run_job(job, options):
     if not wait_for_slot(job):
         update_job(job, status='cancelled')
         return
+    auto_up = str((options or {}).get('auto_upscale') or '').lower().strip()
+    want_auto_up = auto_up in ('2k', '4k') and (options or {}).get('mode', 'video') != 'audio'
+    dl_ok = False
     try:
-        _run_job(job, options)
+        dl_ok = _run_job(job, options, defer_done=want_auto_up)
     finally:
         release_slot()
+    if dl_ok and want_auto_up:
+        _run_auto_upscale_after_download(job, options, auto_up)
 
 
-def _run_job(job, options):
+def _run_job(job, options, defer_done=False):
     try:
         opts, folder = build_opts(job, options)
         update_job(job, folder=folder, status='starting')
@@ -700,16 +712,59 @@ def _run_job(job, options):
             code = ydl.download([job['url']])
         if job['cancel']:
             update_job(job, status='cancelled', speed=None, eta=None)
-        elif code:
+            return False
+        if code:
             update_job(job, status='error', error='Một số mục tải không thành công', speed=None, eta=None)
-        else:
+            return False
+        if not defer_done:
             update_job(job, status='done', percent=100, speed=None, eta=None, stage=None)
+        return True
     except DownloadCancelled:
         update_job(job, status='cancelled', speed=None, eta=None)
+        return False
     except Exception as e:  # noqa: BLE001
         msg = str(e).replace('\x1b[0;31m', '').replace('\x1b[0m', '')
         msg = msg.removeprefix('ERROR: ')
         update_job(job, status='cancelled' if job['cancel'] else 'error', error=msg[:500], speed=None, eta=None)
+        return False
+
+
+def _run_auto_upscale_after_download(job, options, preset_norm: str):
+    """Tự động chạy GPU nâng nét 2K/4K · 60fps ngay sau khi tải xong video TikTok/Facebook/YouTube."""
+    prof = str((options or {}).get('upscale_profile') or 'auto').lower().strip()
+    if prof not in ('auto', 'human', 'general'):
+        prof = 'auto'
+    with jobs_lock:
+        raw_paths = list((job.get('_files') or {}).values())
+        if not raw_paths and job.get('filepath'):
+            raw_paths = [job['filepath']]
+    vid_paths = []
+    seen_p = set()
+    for p in raw_paths:
+        if p and os.path.isfile(p) and Path(p).suffix.lower() in manager.VIDEO_EXTS:
+            rp = str(Path(p).resolve())
+            if rp not in seen_p:
+                seen_p.add(rp)
+                vid_paths.append(Path(rp))
+    if not vid_paths:
+        update_job(job, status='done', percent=100, speed=None, eta=None, stage=None)
+        return
+
+    update_job(job, quality=f'{preset_norm.upper()} 60', status='processing', percent=1,
+               stage=f'Đã tải xong · chuẩn bị nâng nét {preset_norm.upper()} · 60fps…')
+    for idx, vp in enumerate(vid_paths, 1):
+        if job.get('cancel'):
+            update_job(job, status='cancelled', stage=None)
+            return
+        if len(vid_paths) > 1:
+            update_job(job, current_title=f'[{idx}/{len(vid_paths)}] {vp.name}')
+        out_p = inpaint.run_upscale_job(
+            job, vp, preset_norm, update_job,
+            target_fps=60, profile=prof, output_dir=None, finalize_done=False,
+        )
+        if out_p is None:
+            return
+    update_job(job, status='done', percent=100, speed=None, eta=None, stage=None)
 
 
 def start_job(url, options, preview=None):
@@ -765,10 +820,22 @@ def start_inpaint_job(video_path: Path, boxes: list[dict], preview_start=None, p
     return job
 
 
-def start_upscale_job(video_path: Path, preset: str = '4k', target_fps: int = 60, thumbnail: str | None = None):
+def start_upscale_job(
+    video_path: Path,
+    preset: str = '4k',
+    target_fps: int = 60,
+    thumbnail: str | None = None,
+    profile: str = 'auto',
+    output_dir: Path | None = None,
+):
     preset_norm = '2k' if str(preset or '').lower() == '2k' else '4k'
+    prof_norm = str(profile or 'auto').lower().strip()
+    if prof_norm not in ('auto', 'human', 'general'):
+        prof_norm = 'auto'
+    prof_tag = ' · Khóa Người' if prof_norm == 'human' else ' · Video thường' if prof_norm == 'general' else ''
     fps_val = int(target_fps or 60)
     badge = f'{preset_norm.upper()} {fps_val}' if fps_val > 0 else f'AI {preset_norm.upper()}'
+    dest_folder = Path(output_dir) if output_dir else video_path.parent
     thumb = thumbnail
     if not thumb:
         with contextlib.suppress(Exception):
@@ -779,7 +846,7 @@ def start_upscale_job(video_path: Path, preset: str = '4k', target_fps: int = 60
         'id': uuid.uuid4().hex[:10],
         'url': str(video_path),
         'source_file': str(video_path),
-        'title': f'✨ Nâng nét {preset_norm.upper()} · {fps_val}fps: {video_path.name}',
+        'title': f'✨ Nâng nét {preset_norm.upper()} · {fps_val}fps{prof_tag}: {video_path.name}',
         'thumbnail': thumb,
         'mode': 'upscale',
         'quality': badge,
@@ -787,17 +854,22 @@ def start_upscale_job(video_path: Path, preset: str = '4k', target_fps: int = 60
         'stage': f'Đang khởi động GPU nâng nét {preset_norm.upper()} · {fps_val}fps…',
         'percent': 1,
         'cancel': False,
-        'folder': str(video_path.parent),
+        'folder': str(dest_folder),
         'is_preview': False,
         'created': time.time(),
         'updated': time.time(),
-        'options': {'preset': preset_norm, 'target_fps': fps_val},
+        'options': {
+            'preset': preset_norm,
+            'target_fps': fps_val,
+            'profile': prof_norm,
+            'output_dir': str(output_dir) if output_dir else '',
+        },
     }
     with jobs_lock:
         jobs[job['id']] = job
     threading.Thread(
         target=inpaint.run_upscale_job,
-        args=(job, video_path, preset_norm, update_job, fps_val),
+        args=(job, video_path, preset_norm, update_job, fps_val, prof_norm, output_dir),
         daemon=True,
     ).start()
     return job
@@ -1198,15 +1270,76 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def handle_upscale_upload(self, query):
+        """Nhận luồng file video tải thẳng từ máy lên (streaming ra ổ cứng, không tốn RAM) và khởi chạy nâng nét GPU."""
+        if not self.authed():
+            return self.send_json({'error': 'Cần đăng nhập'}, 401)
+        length = int(self.headers.get('Content-Length') or 0)
+        if length <= 0:
+            return self.send_json({'error': 'File video rỗng'}, 400)
+        qs = urllib.parse.parse_qs(query)
+        raw_name = os.path.basename((qs.get('name') or ['video.mp4'])[0]).strip()
+        clean_name = manager.INVALID_NAME.sub('_', raw_name).strip('. ') or 'video.mp4'
+        ext = Path(clean_name).suffix.lower()
+        if not ext:
+            clean_name += '.mp4'
+            ext = '.mp4'
+        if ext not in manager.VIDEO_EXTS:
+            return self.send_json({'error': f'Định dạng {ext} không phải là file video được hỗ trợ'}, 400)
+
+        preset = '2k' if str((qs.get('preset') or ['4k'])[0]).lower() == '2k' else '4k'
+        profile = str((qs.get('profile') or ['auto'])[0]).lower().strip()
+        if profile not in ('auto', 'human', 'general'):
+            profile = 'auto'
+        try:
+            target_fps = int((qs.get('target_fps') or ['60'])[0] or 60)
+        except ValueError:
+            target_fps = 60
+
+        lib_root = Path(download_folder())
+        up_dir = lib_root / 'Uploads'
+        up_dir.mkdir(parents=True, exist_ok=True)
+        stem = Path(clean_name).stem
+        dst = up_dir / f'{stem}{ext}'
+        idx = 2
+        while dst.exists():
+            dst = up_dir / f'{stem} ({idx}){ext}'
+            idx += 1
+        tmp_dst = up_dir / f'.{dst.name}.{uuid.uuid4().hex[:6]}.part'
+        try:
+            remaining = length
+            with open(tmp_dst, 'wb') as out:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1 << 20, remaining))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    remaining -= len(chunk)
+            if remaining > 0 or not tmp_dst.is_file() or tmp_dst.stat().st_size == 0:
+                tmp_dst.unlink(missing_ok=True)
+                return self.send_json({'error': 'Tải video lên bị gián đoạn'}, 400)
+            os.replace(tmp_dst, dst)
+        except OSError as e:
+            tmp_dst.unlink(missing_ok=True)
+            return self.send_json({'error': f'Không lưu được video tải lên: {e}'}, 500)
+
+        job = start_upscale_job(
+            dst, preset=preset, target_fps=target_fps,
+            profile=profile, output_dir=lib_root,
+        )
+        return self.send_json(public_job(job))
+
     def do_POST(self):
         # Chặn request từ trang web khác: bắt buộc header riêng (trình duyệt sẽ preflight và bị từ chối)
         if not self.host_ok() or self.headers.get('X-Studio') != '1':
             return self.send_error(403)
+        path, _, query = self.path.partition('?')
+        if path == '/api/upscale/upload':
+            return self.handle_upscale_upload(query)
         try:
             data = self.read_json()
         except ValueError:
             return self.send_json({'error': 'Dữ liệu không hợp lệ'}, 400)
-        path = self.path.split('?')[0]
 
         if path == '/api/login':
             return self.login(data)
@@ -1227,6 +1360,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith(('/api/library/', '/api/settings')) or path in ('/api/quit', '/api/pick-folder'):
             return self.manage(path, data)
+
+        if path == '/api/pick-videos':
+            return self.send_json({'paths': manager.pick_videos(data.get('initial') or download_folder())})
 
         if path == '/api/info':
             url = (data.get('url') or '').strip()
@@ -1270,11 +1406,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not src.is_file():
                     return self.send_json({'error': 'File video gốc không còn tồn tại'}, 404)
                 opts = old.get('options') or {}
+                out_d = Path(opts['output_dir']) if opts.get('output_dir') else None
                 j = start_upscale_job(
                     src,
                     preset=opts.get('preset') or '4k',
                     target_fps=int(opts.get('target_fps') or 60),
                     thumbnail=old.get('thumbnail'),
+                    profile=opts.get('profile') or 'auto',
+                    output_dir=out_d,
                 )
                 return self.send_json(public_job(j))
             self.send_json(public_job(start_job(old['url'], old['options'], {'title': old['title'], 'thumbnail': old.get('thumbnail')})))
@@ -1315,6 +1454,7 @@ class Handler(BaseHTTPRequestHandler):
             if not fp:
                 return self.send_json({'error': 'Không tìm thấy file video để nâng nét'}, 404)
             preset = '2k' if str(data.get('preset') or '').lower() == '2k' else '4k'
+            profile = str(data.get('profile') or 'auto').lower().strip()
             target_fps = int(data.get('target_fps') or 60)
             src_thumb = None
             if src_job_id:
@@ -1322,8 +1462,35 @@ class Handler(BaseHTTPRequestHandler):
                     src_job = jobs.get(src_job_id)
                     if src_job:
                         src_thumb = src_job.get('thumbnail')
-            job = start_upscale_job(fp, preset=preset, target_fps=target_fps, thumbnail=src_thumb)
+            job = start_upscale_job(fp, preset=preset, target_fps=target_fps, thumbnail=src_thumb, profile=profile)
             self.send_json(public_job(job))
+
+        elif path == '/api/upscale/local':
+            raw_paths = [str(p).strip() for p in (data.get('paths') or []) if p and str(p).strip()]
+            if not raw_paths:
+                return self.send_json({'error': 'Chưa chọn file video nào từ máy'}, 400)
+            valid_files: list[Path] = []
+            for rp in raw_paths[:100]:
+                cand = Path(rp)
+                if not cand.is_file():
+                    return self.send_json({'error': f'Không tìm thấy file: {rp}'}, 404)
+                if cand.suffix.lower() not in manager.VIDEO_EXTS:
+                    return self.send_json({'error': f'File không phải định dạng video hợp lệ: {cand.name}'}, 400)
+                valid_files.append(cand.resolve())
+            preset = '2k' if str(data.get('preset') or '').lower() == '2k' else '4k'
+            profile = str(data.get('profile') or 'auto').lower().strip()
+            target_fps = int(data.get('target_fps') or 60)
+            save_to_lib = bool(data.get('save_to_library', True))
+            lib_root = Path(download_folder()).resolve()
+            created = []
+            for vf in valid_files:
+                in_lib = (vf.parent == lib_root or lib_root in vf.parents)
+                out_dir = (None if in_lib else lib_root) if save_to_lib else None
+                created.append(public_job(start_upscale_job(
+                    vf, preset=preset, target_fps=target_fps,
+                    profile=profile, output_dir=out_dir,
+                )))
+            self.send_json(created)
 
         elif path == '/api/update/check':
             apply_now = bool(data.get('apply')) and not remote

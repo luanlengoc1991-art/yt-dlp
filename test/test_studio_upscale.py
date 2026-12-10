@@ -155,6 +155,194 @@ class TestUpscaleNeuralAndFidelity(unittest.TestCase):
             out2 = inpaint.build_upscale_output_path(src, '4k', fps_tag='60fps')
             self.assertEqual(out2.name, 'Clip Vinhomes [123] [4K 60fps 2].mp4')
 
+            lib_dir = Path(tmp) / 'library'
+            lib_dir.mkdir()
+            out_ext = inpaint.build_upscale_output_path(src, '2k', fps_tag='60fps', output_dir=lib_dir)
+            self.assertEqual(out_ext.parent.resolve(), lib_dir.resolve())
+            self.assertEqual(out_ext.name, 'Clip Vinhomes [123] [2K 60fps].mp4')
+
+
+class TestProfilesMultiFormatAndLocalUpload(unittest.TestCase):
+    def test_profiles_lock_exact_human_formula_and_provide_general_standard_formula(self):
+        human = uw.get_upscale_profile('human')
+        self.assertEqual(human['name'], 'human')
+        # Exact locked 1.8.3 golden parameters for natural human face/lips/teeth
+        self.assertAlmostEqual(human['dni_weight'], 0.78)
+        self.assertAlmostEqual(human['fidelity_strength'], 0.86)
+        self.assertAlmostEqual(human['low_drift_suppress'], 0.80)
+        self.assertAlmostEqual(human['micro_edge_boost'], 0.08)
+        self.assertAlmostEqual(human['hf_clamp'], 0.15)
+        self.assertAlmostEqual(human['stab_thresh'], 0.030)
+        self.assertAlmostEqual(human['stab_weight'], 0.16)
+        self.assertEqual(tuple(human['rife_scales']), (4.0, 2.0, 1.0, 1.0, 1.0))
+        self.assertTrue(human['rife_ensemble'])
+        self.assertAlmostEqual(human['cont_prior_gain'], 0.75)
+
+        general = uw.get_upscale_profile('general')
+        self.assertEqual(general['name'], 'general')
+        self.assertGreater(general['dni_weight'], human['dni_weight'])
+        self.assertGreater(general['fidelity_strength'], human['fidelity_strength'])
+
+        # General profile recovers slightly crisper high-frequency detail than human while still clamping global drift
+        torch.manual_seed(7)
+        base = torch.full((1, 3, 64, 64), 0.45)
+        fine_tex = (torch.rand(1, 3, 64, 64) - 0.5) * 0.14
+        sr_tex = (base + fine_tex).clamp(0.0, 1.0)
+        out_human = uw.fidelity_blend(sr_tex, base, 64, 64, profile='human')
+        out_general = uw.fidelity_blend(sr_tex, base, 64, 64, profile='general')
+        self.assertGreater((out_general - base).abs().mean().item(), (out_human - base).abs().mean().item())
+
+        drifted = torch.full((1, 3, 64, 64), 0.65)
+        locked_general = uw.fidelity_blend(drifted, base, 64, 64, profile='general')
+        self.assertLess((locked_general - base).abs().mean().item(), 0.08)
+
+    def test_auto_profile_resolution_selects_human_or_general(self):
+        import numpy as np
+        from unittest import mock
+
+        # Explicit choices bypass face detection
+        self.assertEqual(uw.resolve_profile_choice('human', sample_frames=[]), 'human')
+        self.assertEqual(uw.resolve_profile_choice('general', sample_frames=[]), 'general')
+
+        # Uniform non-face scenery frame -> resolves 'auto' to 'general'
+        sky = np.zeros((180, 320, 3), dtype=np.uint8)
+        sky[:, :, 2] = 180
+        self.assertEqual(uw.resolve_profile_choice('auto', sample_frames=[sky]), 'general')
+
+        # When neural face detector reports high-confidence face (>= 0.80) -> resolves 'auto' to 'human'
+        with mock.patch.object(uw, 'detect_max_face_confidence', return_value=0.92):
+            self.assertEqual(uw.resolve_profile_choice('auto', sample_frames=[sky]), 'human')
+
+    def test_multi_aspect_vfr_and_audio_codec_compatibility(self):
+        # Diverse social media aspect ratios: TikTok 576x1024, FB 4:5 (1080x1350), 3:4 (1080x1440), 21:9 (1920x800)
+        self.assertEqual(uw.compute_target_dims(576, 1024, '4k'), (2160, 3840))
+        self.assertEqual(uw.compute_target_dims(1080, 1350, '4k'), (2160, 2700))
+        self.assertEqual(uw.compute_target_dims(1080, 1440, '4k'), (2160, 2880))
+        self.assertEqual(uw.compute_target_dims(1920, 800, '4k'), (3840, 1600))
+
+        # WebM '0/0' avg_frame_rate falls back cleanly to r_frame_rate '24/1'
+        fps_w, rat_w, vfr_w = uw.normalize_stream_fps('0/0', '24/1')
+        self.assertAlmostEqual(fps_w, 24.0)
+        self.assertEqual(rat_w, '24/1')
+        self.assertFalse(vfr_w)
+
+        # VFR phone/Facebook video with timebase r_frame_rate '90000/1' and avg '29850/1000' -> VFR flagged & capped
+        fps_v, rat_v, vfr_v = uw.normalize_stream_fps('29850/1000', '90000/1')
+        self.assertAlmostEqual(fps_v, 29.85, places=2)
+        self.assertTrue(vfr_v)
+        self.assertNotIn('90000', rat_v)
+
+        # Audio codec muxing into MP4: lossless copy for AAC/MP3, safe AAC transcode for Opus/Vorbis/PCM
+        self.assertEqual(uw.choose_audio_encode_args('aac'), ['-c:a', 'copy'])
+        self.assertEqual(uw.choose_audio_encode_args('mp3'), ['-c:a', 'copy'])
+        self.assertEqual(uw.choose_audio_encode_args('opus'), ['-c:a', 'aac', '-b:a', '192k'])
+        self.assertEqual(uw.choose_audio_encode_args('pcm_s16le'), ['-c:a', 'aac', '-b:a', '192k'])
+
+    def test_upload_and_local_upscale_http_endpoints(self):
+        import json
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from unittest import mock
+
+        import server as studio_server
+
+        self.assertIn('/api/pick-videos', studio_server.LOCAL_ONLY)
+        self.assertIn('/api/upscale/local', studio_server.LOCAL_ONLY)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_dir = Path(tmp) / 'studio_lib'
+            dl_dir.mkdir()
+            ext_dir = Path(tmp) / 'desktop'
+            ext_dir.mkdir()
+            local_vid = ext_dir / 'My Local Clip.mov'
+            local_vid.write_bytes(b'fake-mov-bytes-12345')
+            bad_txt = ext_dir / 'notes.txt'
+            bad_txt.write_text('not a video', encoding='utf-8')
+
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), studio_server.Handler)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            calls = []
+
+            def _fake_start(video_path, preset='4k', target_fps=60, thumbnail=None, profile='auto', output_dir=None):
+                calls.append({
+                    'video_path': Path(video_path),
+                    'preset': preset,
+                    'target_fps': target_fps,
+                    'profile': profile,
+                    'output_dir': Path(output_dir) if output_dir else None,
+                })
+                return {
+                    'id': f'job{len(calls)}',
+                    'title': Path(video_path).name,
+                    'mode': 'upscale',
+                    'status': 'processing',
+                    'percent': 1,
+                    'created': 1.0,
+                    'updated': 1.0,
+                }
+
+            try:
+                with (
+                    mock.patch.object(studio_server, 'download_folder', return_value=str(dl_dir)),
+                    mock.patch.object(studio_server, 'start_upscale_job', side_effect=_fake_start),
+                ):
+                    # 1. Binary streaming upload from browser / drag-drop
+                    payload = b'\x00\x00\x00\x18ftypmp42-uploaded-video-stream'
+                    up_url = (
+                        f'http://127.0.0.1:{port}/api/upscale/upload'
+                        '?name=Video%20Tu%20May.mp4&preset=2k&profile=general&target_fps=60'
+                    )
+                    req_up = urllib.request.Request(
+                        up_url, data=payload, method='POST',
+                        headers={'X-Studio': '1', 'Content-Type': 'application/octet-stream'},
+                    )
+                    with urllib.request.urlopen(req_up, timeout=5) as resp:
+                        res_up = json.loads(resp.read().decode('utf-8'))
+                    self.assertEqual(res_up['id'], 'job1')
+                    self.assertEqual(len(calls), 1)
+                    self.assertTrue(calls[0]['video_path'].is_file())
+                    self.assertEqual(calls[0]['video_path'].read_bytes(), payload)
+                    self.assertEqual(calls[0]['preset'], '2k')
+                    self.assertEqual(calls[0]['profile'], 'general')
+                    self.assertEqual(calls[0]['output_dir'].resolve(), dl_dir.resolve())
+
+                    # 2. Direct zero-copy local path upscale
+                    loc_body = json.dumps({
+                        'paths': [str(local_vid)],
+                        'preset': '4k',
+                        'profile': 'human',
+                        'target_fps': 60,
+                    }).encode('utf-8')
+                    req_loc = urllib.request.Request(
+                        f'http://127.0.0.1:{port}/api/upscale/local',
+                        data=loc_body, method='POST',
+                        headers={'X-Studio': '1', 'Content-Type': 'application/json'},
+                    )
+                    with urllib.request.urlopen(req_loc, timeout=5) as resp2:
+                        res_loc = json.loads(resp2.read().decode('utf-8'))
+                    self.assertEqual(len(res_loc), 1)
+                    self.assertEqual(calls[1]['video_path'].resolve(), local_vid.resolve())
+                    self.assertEqual(calls[1]['preset'], '4k')
+                    self.assertEqual(calls[1]['profile'], 'human')
+                    self.assertEqual(calls[1]['output_dir'].resolve(), dl_dir.resolve())
+
+                    # 3. Non-video file rejected with 400
+                    bad_body = json.dumps({'paths': [str(bad_txt)], 'preset': '4k'}).encode('utf-8')
+                    req_bad = urllib.request.Request(
+                        f'http://127.0.0.1:{port}/api/upscale/local',
+                        data=bad_body, method='POST',
+                        headers={'X-Studio': '1', 'Content-Type': 'application/json'},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req_bad, timeout=5)
+                    self.assertEqual(ctx.exception.code, 400)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == '__main__':
     unittest.main()

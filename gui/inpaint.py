@@ -65,9 +65,15 @@ UPSCALE_WEIGHT_FILES = (
         ),
     ),
 )
+FACE_DETECT_WEIGHT_FILES = (
+    ('pnet.pt', 25_000, 'https://raw.githubusercontent.com/timesler/facenet-pytorch/master/data/pnet.pt'),
+    ('rnet.pt', 350_000, 'https://raw.githubusercontent.com/timesler/facenet-pytorch/master/data/rnet.pt'),
+    ('onet.pt', 1_400_000, 'https://raw.githubusercontent.com/timesler/facenet-pytorch/master/data/onet.pt'),
+)
 REQUIRED_PKGS = ('torch', 'torchvision', 'einops', 'scipy', 'PIL', 'numpy')
 
 _install_lock = threading.Lock()
+_gpu_upscale_lock = threading.Lock()
 _engine_state = {
     'installing': False,
     'progress': 0,
@@ -123,20 +129,27 @@ def build_output_path(video_path: str | Path) -> Path:
         n += 1
 
 
-def build_upscale_output_path(video_path: str | Path, preset: str = '4k', fps_tag: str = '60fps') -> Path:
+def build_upscale_output_path(
+    video_path: str | Path,
+    preset: str = '4k',
+    fps_tag: str = '60fps',
+    output_dir: str | Path | None = None,
+) -> Path:
     src = Path(video_path)
+    dest_dir = Path(output_dir) if output_dir else src.parent
+    dest_dir.mkdir(parents=True, exist_ok=True)
     base_stem = src.stem
     for suffix in (' [2K 60fps]', ' [4K 60fps]', ' [2K]', ' [4K]'):
         if base_stem.endswith(suffix):
             base_stem = base_stem[:-len(suffix)]
             break
     tag = f'{str(preset or "4k").upper()} {fps_tag}'.strip()
-    cand = src.with_name(f'{base_stem} [{tag}].mp4')
+    cand = dest_dir / f'{base_stem} [{tag}].mp4'
     if not cand.exists():
         return cand
     n = 2
     while True:
-        cand = src.with_name(f'{base_stem} [{tag} {n}].mp4')
+        cand = dest_dir / f'{base_stem} [{tag} {n}].mp4'
         if not cand.exists():
             return cand
         n += 1
@@ -635,6 +648,13 @@ def ensure_upscale_engine(progress_cb=None) -> tuple[dict, Path]:
                     raise RuntimeError(f'Không tải được model {name}: {last_err}')
                 done_prev += approx_sz
 
+            # Bộ trọng số nhận diện khuôn mặt MTCNN (<2 MB) giúp tự động khóa công thức Người vs Video thường
+            for f_name, f_min_sz, f_url in FACE_DETECT_WEIGHT_FILES:
+                f_dst = w_dir / f_name
+                if not (f_dst.is_file() and f_dst.stat().st_size >= f_min_sz):
+                    with contextlib.suppress(Exception):
+                        _download_with_progress(f_url, f_dst)
+
             _engine_state.update(installing=False, progress=100, stage='Sẵn sàng', error=None)
             return rt, w_dir
         except Exception as e:
@@ -648,85 +668,107 @@ def run_upscale_job(
     preset: str,
     update_job_fn,
     target_fps: int = 60,
-):
-    """Chạy tiến trình GPU nâng nét 2K/4K + nội suy mượt 60fps, cập nhật tiến độ trực tiếp lên Studio."""
+    profile: str = 'auto',
+    output_dir: Path | None = None,
+    finalize_done: bool = True,
+) -> Path | None:
+    """Chạy tiến trình GPU nâng nét 2K/4K + nội suy mượt 60fps, tuần tự qua khóa GPU để không bao giờ tràn VRAM."""
     proc = None
     try:
         preset_norm = '2k' if str(preset or '').lower() == '2k' else '4k'
+        prof_norm = str(profile or 'auto').lower().strip()
+        if prof_norm not in ('auto', 'human', 'general'):
+            prof_norm = 'auto'
         fps_tag = f'{int(target_fps)}fps' if target_fps and target_fps > 0 else ''
-        update_job_fn(job, status='processing', percent=1, stage=f'Đang kiểm tra AI Engine ({preset_norm.upper()} · {fps_tag})…')
-        rt, w_dir = ensure_upscale_engine(
-            progress_cb=lambda stg, pct: update_job_fn(job, status='processing', stage=stg, percent=min(15, pct * 0.15)),
-        )
-        out_path = build_upscale_output_path(video_path, preset_norm, fps_tag=fps_tag)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            spec_path = Path(tmp) / 'upscale_spec.json'
-            spec_path.write_text(json.dumps({
-                'video_path': str(video_path),
-                'output_path': str(out_path),
-                'weights_dir': str(w_dir),
-                'ffmpeg': shutil.which('ffmpeg') or 'ffmpeg',
-                'ffprobe': shutil.which('ffprobe') or 'ffprobe',
-                'preset': preset_norm,
-                'target_fps': int(target_fps),
-                'device': 'auto',
-                'fp16': True,
-            }, ensure_ascii=False), encoding='utf-8')
+        if _gpu_upscale_lock.locked():
+            update_job_fn(job, status='processing', stage='Đang chờ lượt GPU nâng nét…')
 
-            cmd = [rt['python'], str(upscale_worker_script_path()), '--spec', str(spec_path)]
-            env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding='utf-8', errors='replace', env=env, creationflags=NO_WINDOW,
+        with _gpu_upscale_lock:
+            if job.get('cancel'):
+                update_job_fn(job, status='cancelled', stage=None)
+                return None
+
+            update_job_fn(job, status='processing', percent=1, stage=f'Đang kiểm tra AI Engine ({preset_norm.upper()} · {fps_tag})…')
+            rt, w_dir = ensure_upscale_engine(
+                progress_cb=lambda stg, pct: update_job_fn(job, status='processing', stage=stg, percent=min(15, pct * 0.15)),
             )
-            tail_lines: list[str] = []
-            result_meta = None
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                if job.get('cancel'):
-                    proc.terminate()
-                    update_job_fn(job, status='cancelled', stage=None)
-                    return
-                line = raw_line.strip()
-                if not line:
-                    continue
-                if line.startswith('STUDIO_PROGRESS:'):
-                    with contextlib.suppress(ValueError):
-                        ev = json.loads(line.removeprefix('STUDIO_PROGRESS:'))
-                        fields = {'status': 'processing'}
-                        if ev.get('stage'):
-                            fields['stage'] = ev['stage']
-                        if ev.get('percent') is not None:
-                            fields['percent'] = ev['percent']
-                        if ev.get('result'):
-                            result_meta = ev['result']
-                        update_job_fn(job, **fields)
-                else:
-                    tail_lines.append(line)
-                    if len(tail_lines) > 25:
-                        tail_lines.pop(0)
-            proc.wait()
+            out_path = build_upscale_output_path(video_path, preset_norm, fps_tag=fps_tag, output_dir=output_dir)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                spec_path = Path(tmp) / 'upscale_spec.json'
+                spec_path.write_text(json.dumps({
+                    'video_path': str(video_path),
+                    'output_path': str(out_path),
+                    'weights_dir': str(w_dir),
+                    'ffmpeg': shutil.which('ffmpeg') or 'ffmpeg',
+                    'ffprobe': shutil.which('ffprobe') or 'ffprobe',
+                    'preset': preset_norm,
+                    'profile': prof_norm,
+                    'target_fps': int(target_fps),
+                    'device': 'auto',
+                    'fp16': True,
+                }, ensure_ascii=False), encoding='utf-8')
+
+                cmd = [rt['python'], str(upscale_worker_script_path()), '--spec', str(spec_path)]
+                env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding='utf-8', errors='replace', env=env, creationflags=NO_WINDOW,
+                )
+                tail_lines: list[str] = []
+                result_meta = None
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    if job.get('cancel'):
+                        proc.terminate()
+                        update_job_fn(job, status='cancelled', stage=None)
+                        return None
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if line.startswith('STUDIO_PROGRESS:'):
+                        with contextlib.suppress(ValueError):
+                            ev = json.loads(line.removeprefix('STUDIO_PROGRESS:'))
+                            fields = {'status': 'processing'}
+                            if ev.get('stage'):
+                                fields['stage'] = ev['stage']
+                            if ev.get('percent') is not None:
+                                fields['percent'] = ev['percent']
+                            if ev.get('result'):
+                                result_meta = ev['result']
+                            update_job_fn(job, **fields)
+                    else:
+                        tail_lines.append(line)
+                        if len(tail_lines) > 25:
+                            tail_lines.pop(0)
+                proc.wait()
 
         if job.get('cancel'):
             update_job_fn(job, status='cancelled', stage=None)
-            return
+            return None
         if proc.returncode != 0 or not out_path.is_file():
             err_msg = '\n'.join(tail_lines[-6:]) or 'Tiến trình nâng nét 2K/4K kết thúc với lỗi không xác định'
             update_job_fn(job, status='error', error=err_msg[:500], stage=None)
-            return
+            return None
 
         job.setdefault('_files', {})[uuid.uuid4().hex[:8]] = str(out_path)
-        update_job_fn(
-            job,
-            status='done',
-            percent=100,
-            stage=None,
-            filepath=str(out_path),
-            upscale_result=result_meta,
-        )
+        if finalize_done:
+            update_job_fn(
+                job,
+                status='done',
+                percent=100,
+                stage=None,
+                filepath=str(out_path),
+                folder=str(out_path.parent),
+                upscale_result=result_meta,
+            )
+        else:
+            update_job_fn(job, filepath=str(out_path), upscale_result=result_meta)
+        return out_path
     except Exception as e:
         if proc and proc.poll() is None:
             with contextlib.suppress(Exception):
                 proc.terminate()
         update_job_fn(job, status='cancelled' if job.get('cancel') else 'error', error=str(e)[:500], stage=None)
+        return None
