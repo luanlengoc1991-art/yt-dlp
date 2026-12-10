@@ -2206,11 +2206,23 @@ async function triggerManualUpdate() {
   if (hdrBtn) { hdrBtn.classList.add('is-busy'); hdrLbl.textContent = 'Đang kiểm tra…'; }
   toast('Đang kiểm tra phiên bản mới nhất…');
   await api('/api/update/check', { apply: true }).catch(() => {});
+  let unreachableCount = 0;
   for (let i = 0; i < 40; i++) {
     await new Promise(r => setTimeout(r, 750));
     const u = await api('/api/update').catch(() => null);
     await pollUpdate();
-    if (!u) continue;
+    if (!u) {
+      unreachableCount++;
+      if (unreachableCount >= 4) {
+        const cfg = await api('/api/config').catch(() => null);
+        if (cfg?.studio_version && cfg.studio_version !== state.config.studio_version) {
+          location.reload();
+          return;
+        }
+      }
+      continue;
+    }
+    unreachableCount = 0;
     if (u.status === 'latest') {
       manualUpdatePending = false;
       if (hdrBtn) {
@@ -2228,6 +2240,11 @@ async function triggerManualUpdate() {
       return;
     }
     if (u.status === 'ready') return;
+  }
+  manualUpdatePending = false;
+  if (hdrBtn) { hdrBtn.classList.remove('is-busy'); hdrLbl.textContent = 'Cập nhật phiên bản'; }
+  if (unreachableCount > 0) {
+    toast('Máy chủ ứng dụng vừa khởi động lại — hãy mở lại cửa sổ Studio nếu chưa tự tải lại.');
   }
 }
 

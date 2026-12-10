@@ -1742,7 +1742,7 @@ def update_loop():
     else:
         time.sleep(1.5)
     while True:
-        check_update(apply_now=True)
+        check_update(apply_now=False)
         if update['status'] == 'ready':
             # Bắt buộc đồng bộ lên bản mới: rảnh thì khởi động lại ngay, đang tải video thì chờ xong (tối đa 30 phút)
             deadline = time.monotonic() + 30 * 60
@@ -1759,7 +1759,15 @@ def has_active_jobs():
         return any(j.get('status') not in ('done', 'error', 'cancelled') for j in jobs.values())
 
 
+_restart_lock = threading.Lock()
+_restart_started = threading.Event()
+
+
 def restart_into_new_version():
+    with _restart_lock:
+        if _restart_started.is_set():
+            return
+        _restart_started.set()
     keep = [a for a in sys.argv[1:] if a in ('--background', '--no-browser')]
     spawn_kw = (
         {'creationflags': subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -1984,7 +1992,7 @@ def pick_webview_storage_dir(app_data_dir, force_isolated=False):
     return primary, False
 
 
-def native_window(url, isolated_storage=False):
+def native_window(url, isolated_storage=False, monitor_port=None, monitor_interval=2.5):
     """Cửa sổ riêng của app (WebView2 trên Windows, WKWebView/Cocoa trên macOS), mở phóng to; chặn tới khi người dùng đóng cửa sổ.
     Không có pywebview / WebView hoặc WebView2 báo lỗi khởi tạo thì trả False để mở bằng trình duyệt."""
     try:
@@ -1995,6 +2003,7 @@ def native_window(url, isolated_storage=False):
         return False
     webview_dir, is_temp = pick_webview_storage_dir(APP_DATA_DIR, force_isolated=isolated_storage)
     init_failed = [False]
+    stop_monitor = threading.Event()
     pw_logger = logging.getLogger('pywebview')
     win_ref = [None]
 
@@ -2007,6 +2016,22 @@ def native_window(url, isolated_storage=False):
                     with contextlib.suppress(Exception):
                         w.destroy()
 
+    def _watch_backend():
+        misses = 0
+        need_misses = 1 if monitor_interval < 0.1 else 2
+        while not stop_monitor.wait(monitor_interval):
+            ok, ver = studio_info(monitor_port)
+            if ok and (not ver or ver == STUDIO_VERSION):
+                misses = 0
+                continue
+            misses += 1
+            if misses >= need_misses:
+                w = win_ref[0]
+                if w is not None:
+                    with contextlib.suppress(Exception):
+                        w.destroy()
+                return
+
     trap = _InitFailTrap()
     pw_logger.addHandler(trap)
     try:
@@ -2015,6 +2040,8 @@ def native_window(url, isolated_storage=False):
         win = webview.create_window(title, url, width=1440, height=940, min_size=(960, 640),
                                     maximized=True, background_color='#0b0d12', text_select=True)
         win_ref[0] = win
+        if monitor_port is not None:
+            win.events.shown += lambda: threading.Thread(target=_watch_backend, daemon=True).start()
         start_kw = {'private_mode': False, 'storage_path': str(webview_dir)}
         if os.name == 'nt':
             icon = None
@@ -2034,10 +2061,28 @@ def native_window(url, isolated_storage=False):
         traceback.print_exc()
         return False
     finally:
+        stop_monitor.set()
         pw_logger.removeHandler(trap)
         if is_temp:
             with contextlib.suppress(OSError):
                 shutil.rmtree(webview_dir, ignore_errors=True)
+
+
+def handle_already_running(url, port=PORT, no_window=False, after_update=False):
+    """Xử lý khi đã có tiến trình cùng phiên bản giữ cổng: ưu tiên đưa cửa sổ sẵn có lên trước,
+    chặn tuyệt đối việc nhân đôi cửa sổ phụ sau tự cập nhật (--after-update)."""
+    if no_window:
+        return
+    tries = 12 if after_update else 5
+    for i in range(tries):
+        if focus_existing_window():
+            return
+        if i + 1 < tries:
+            time.sleep(0.25)
+    if after_update:
+        return
+    if not native_window(url, isolated_storage=True, monitor_port=port):
+        open_window(url)
 
 
 def open_window(url):
@@ -2139,8 +2184,7 @@ def main():
     # --background: chạy nền khi khởi động Windows, không mở cửa sổ
     no_window = '--no-browser' in sys.argv or '--background' in sys.argv
     if already:
-        if not no_window and not focus_existing_window() and not native_window(url, isolated_storage=True):
-            open_window(url)
+        handle_already_running(url, port=port, no_window=no_window, after_update=after_update)
         return
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     print(f'yt-dlp Studio {STUDIO_VERSION} đang chạy tại {url}')

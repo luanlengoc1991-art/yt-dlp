@@ -312,6 +312,104 @@ class TestStudioUpdater(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertTrue(destroyed)
 
+    def test_restart_into_new_version_is_single_flight(self):
+        popen_calls = []
+        timers = []
+
+        class FakeTimer:
+            def __init__(self, delay, fn):
+                timers.append((delay, fn))
+
+            def start(self):
+                pass
+
+        if hasattr(studio_server, '_restart_started'):
+            studio_server._restart_started.clear()
+        try:
+            with (
+                mock.patch.object(studio_server.subprocess, 'Popen', side_effect=lambda *a, **kw: popen_calls.append(a[0])),
+                mock.patch.object(studio_server, 'stop_tunnel'),
+                mock.patch.object(studio_server.threading, 'Timer', FakeTimer),
+            ):
+                studio_server.restart_into_new_version()
+                studio_server.restart_into_new_version()
+        finally:
+            if hasattr(studio_server, '_restart_started'):
+                studio_server._restart_started.clear()
+
+        self.assertEqual(len(popen_calls), 1)
+
+    def test_handle_already_running_after_update_never_opens_duplicate_window(self):
+        native_calls = []
+        open_calls = []
+        focus_attempts = []
+
+        def fake_focus():
+            focus_attempts.append(1)
+            return len(focus_attempts) >= 2
+
+        with (
+            mock.patch.object(studio_server, 'focus_existing_window', side_effect=fake_focus),
+            mock.patch.object(studio_server, 'native_window', side_effect=lambda *a, **kw: native_calls.append((a, kw)) or True),
+            mock.patch.object(studio_server, 'open_window', side_effect=lambda *a, **kw: open_calls.append(a)),
+            mock.patch.object(studio_server.time, 'sleep'),
+        ):
+            studio_server.handle_already_running('http://127.0.0.1:8765', no_window=False, after_update=True)
+
+        self.assertEqual(native_calls, [])
+        self.assertEqual(open_calls, [])
+        self.assertGreaterEqual(len(focus_attempts), 2)
+
+    def test_secondary_native_window_destroys_itself_when_backend_dies(self):
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_app_data = Path(tmp) / 'yt-dlp-studio'
+            destroyed = []
+
+            class _FakeEvents:
+                def __init__(self):
+                    self.shown = []
+
+                def __iadd__(self, cb):
+                    self.shown.append(cb)
+                    return self
+
+            class _FakeWin:
+                def __init__(self):
+                    self.events = types.SimpleNamespace(shown=_FakeEvents())
+
+                def destroy(self):
+                    destroyed.append(True)
+
+            fake_win = _FakeWin()
+
+            def fake_start(**kwargs):
+                for cb in list(fake_win.events.shown.shown):
+                    cb()
+                for _ in range(30):
+                    if destroyed:
+                        break
+                    import time as _t
+                    _t.sleep(0.02)
+
+            fake_webview = types.SimpleNamespace(
+                create_window=lambda *a, **kw: fake_win,
+                start=fake_start,
+            )
+            with (
+                mock.patch.object(studio_server, 'APP_DATA_DIR', fake_app_data),
+                mock.patch.dict(studio_server.sys.modules, {'webview': fake_webview}),
+                mock.patch.object(studio_server, 'studio_info', return_value=(False, None)),
+            ):
+                studio_server.native_window(
+                    'http://127.0.0.1:8765',
+                    isolated_storage=True,
+                    monitor_port=8765,
+                    monitor_interval=0.01,
+                )
+            self.assertTrue(destroyed)
+
 
 if __name__ == '__main__':
     unittest.main()
