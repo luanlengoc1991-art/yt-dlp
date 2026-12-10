@@ -63,6 +63,14 @@ class TestUpscaleGeometryAndSchedule(unittest.TestCase):
         self.assertFalse(uw.is_scene_cut(f_dark, f_slightly_shifted))
         self.assertTrue(uw.is_scene_cut(f_dark, f_bright_cut))
 
+    def test_choose_sr_weights_uses_4x_for_720p_to_4k_and_2x_for_1080p_to_4k(self):
+        # 720p -> 4K is 3.0x (> 2.15x) -> must use 4x RealESR-v3 supersampling
+        self.assertEqual(uw.choose_sr_weights(1280, 720, 3840, 2160)[0], 'realesr-general-x4v3.pth')
+        # 720p -> 2K is 2.0x -> 2xNomosUni
+        self.assertEqual(uw.choose_sr_weights(1280, 720, 2560, 1440)[0], '2xNomosUni_compact_multijpg.pth')
+        # 1080p -> 4K is 2.0x -> 2xNomosUni
+        self.assertEqual(uw.choose_sr_weights(1920, 1080, 3840, 2160)[0], '2xNomosUni_compact_multijpg.pth')
+
 
 class TestUpscaleNeuralAndFidelity(unittest.TestCase):
     def test_srvgg_tiled_matches_full_inference_and_fidelity_blend_locks_structure(self):

@@ -59,6 +59,14 @@ def compute_target_dims(width: int, height: int, preset: str = '4k') -> tuple[in
     return out_w, out_h
 
 
+def choose_sr_weights(in_w: int, in_h: int, out_w: int, out_h: int) -> tuple[str, str | None, str]:
+    """Chọn model 4x (+ khử nhiễu WDN) khi tỷ lệ phóng > 2.15x (vd 720p -> 4K = 3.0x), ngược lại dùng 2xNomosUni."""
+    scale_needed = max(out_w / float(max(1, in_w)), out_h / float(max(1, in_h)))
+    if scale_needed > 2.15:
+        return 'realesr-general-x4v3.pth', 'realesr-general-wdn-x4v3.pth', 'RealESR-v3 4x'
+    return '2xNomosUni_compact_multijpg.pth', None, '2xNomosUni Realistic'
+
+
 def _parse_rational(rate_str: str, fallback: float = 30.0) -> tuple[int, int]:
     if rate_str and '/' in rate_str:
         n_s, d_s = rate_str.split('/', 1)
@@ -524,17 +532,9 @@ def process_video_upscale(
     if device.type == 'cuda':
         torch.backends.cudnn.benchmark = True
 
-    # Chọn model 2x cho video >= 720p, model 4x (+ khử nhiễu WDN) cho video độ phân giải thấp < 720p
-    scale_needed = max(out_w / float(in_w), out_h / float(in_h))
-    short_in = min(in_w, in_h)
-    if short_in < 680 and scale_needed > 2.15:
-        sr_weight = weights_dir / 'realesr-general-x4v3.pth'
-        dni_weight_path = weights_dir / 'realesr-general-wdn-x4v3.pth'
-        model_label = 'RealESR-v3 4x'
-    else:
-        sr_weight = weights_dir / '2xNomosUni_compact_multijpg.pth'
-        dni_weight_path = None
-        model_label = '2xNomosUni Realistic'
+    sr_name, dni_name, model_label = choose_sr_weights(in_w, in_h, out_w, out_h)
+    sr_weight = weights_dir / sr_name
+    dni_weight_path = (weights_dir / dni_name) if dni_name else None
 
     tag_label = f'{preset_norm.upper()} · {round(out_fps)}fps'
     emit('Đang nạp model AI GPU…', 4.0)
