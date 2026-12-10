@@ -124,6 +124,63 @@ class TestUpscaleGeometryAndSchedule(unittest.TestCase):
         stab_fast = uw.temporal_stabilize_keyframe(fast_lip, curr, fast_lip)
         self.assertAlmostEqual(stab_fast.mean().item(), 0.50, places=5)
 
+    def test_fast_drone_pan_is_not_misclassified_as_scene_cut(self):
+        import numpy as np
+        # Continuous fast drone pan across sunlit architecture: high per-frame pixel diff (30..36), low color EMD (~1.1)
+        diffs = np.full(30, 32.5, dtype=np.float32)
+        emds = np.full(30, 1.1, dtype=np.float32)
+        # Single true hard cut at index 14 -> new scene
+        diffs[14] = 76.0
+        emds[14] = 52.0
+        plan = uw.detect_pulldown_and_true_times(diffs, in_fps=24.0, emd_diffs=emds)
+        self.assertEqual(plan['scene_cuts'], 1)
+
+        # Live GPU is_scene_cut: high-contrast vertical stripes shifted by half period -> pixel L1 ~0.35 (>0.22),
+        # but color distribution is identical (pure spatial pan, NOT a scene cut!)
+        x = torch.arange(128, dtype=torch.float32).view(1, 1, 1, 128).expand(1, 3, 128, 128)
+        pan0 = (0.5 + 0.42 * torch.sin(x * 0.25)).clamp(0.0, 1.0)
+        pan1 = (0.5 + 0.42 * torch.sin((x - 10.0) * 0.25)).clamp(0.0, 1.0)
+        self.assertGreater((pan0 - pan1).abs().mean().item(), 0.25)
+        self.assertFalse(uw.is_scene_cut(pan0, pan1))
+
+    def test_speed_ramp_and_multi_duplicate_slowmo_reconstructs_smooth_cadence(self):
+        import numpy as np
+        # Shot with:
+        # - 2x slow-mo (1-frame dup: 0.05, 18.0, 0.05, 18.0)
+        # - 3x slow-mo (2-frame consecutive dups: 0.04, 0.05, 18.0, 0.04, 0.04, 18.0)
+        # - Fast clean 24fps run (15.0 x 12)
+        # - 10-frame intentional static end-card hold (0.01 x 10)
+        seq = (
+            [0.05, 18.0, 0.05, 18.0, 0.05, 18.0]
+            + [0.04, 0.05, 18.0, 0.04, 0.04, 18.0]
+            + [15.0] * 12
+            + [0.01] * 10
+        )
+        diffs = np.array(seq, dtype=np.float32)
+        plan = uw.detect_pulldown_and_true_times(diffs, in_fps=24.0)
+        # 3 single dups + 4 double-run dups = 7 artificial repeats dropped; 10-frame static hold kept intact!
+        self.assertEqual(plan['dropped_dups'], 7)
+        # Clean tail static frames must remain at ~1/24s (~0.0417s) spacing without global stretching
+        tail_dt = np.diff(plan['true_times'][-8:])
+        self.assertTrue(all(0.038 <= d <= 0.046 for d in tail_dt), f'Distorted static tail: {tail_dt}')
+
+    def test_aligned_linear_temporal_blend_prevents_12hz_mask_step_judder(self):
+        # Aligned background/water shimmer (|w0 - w1| = 0.018): even when RIFE raw logit snaps +3.5 vs -3.5,
+        # blend must stay linear ~(1 - t) instead of snapping 0.97 -> 0.03!
+        w0 = torch.full((1, 3, 16, 16), 0.500)
+        w1 = torch.full((1, 3, 16, 16), 0.518)
+        m_t40 = uw.anti_ghost_merge(w0, w1, torch.full((1, 1, 16, 16), 3.5), timestep=0.4).mean().item()
+        m_t80 = uw.anti_ghost_merge(w0, w1, torch.full((1, 1, 16, 16), -3.5), timestep=0.8).mean().item()
+        # Ideal linear values: 0.500 + 0.4*0.018 = 0.5072, 0.500 + 0.8*0.018 = 0.5144
+        self.assertAlmostEqual(m_t40, 0.5072, delta=0.0020)
+        self.assertAlmostEqual(m_t80, 0.5144, delta=0.0020)
+
+        # True occlusion (|w0 - w1| = 0.60, e.g. lip/pillar edge): sharp RIFE logit (+3.5) still dominates (>= 0.95 w0)
+        occ0 = torch.full((1, 3, 16, 16), 0.80)
+        occ1 = torch.full((1, 3, 16, 16), 0.20)
+        m_occ = uw.anti_ghost_merge(occ0, occ1, torch.full((1, 1, 16, 16), 3.5), timestep=0.4).mean().item()
+        self.assertGreater(m_occ, 0.77)
+
 
 class TestUpscaleNeuralAndFidelity(unittest.TestCase):
     def test_srvgg_tiled_matches_full_inference_and_fidelity_blend_locks_structure(self):

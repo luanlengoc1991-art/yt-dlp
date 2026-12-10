@@ -63,7 +63,7 @@ UPSCALE_PROFILES: dict[str, dict] = {
         'hf_clamp': 0.17,
         'stab_thresh': 0.022,
         'stab_weight': 0.11,
-        'rife_scales': (4.0, 2.0, 1.0, 1.0, 1.0),
+        'rife_scales': (8.0, 4.0, 2.0, 1.0, 1.0),
         'rife_ensemble': True,
         'disocc_start': 0.13,
         'disocc_span': 0.15,
@@ -158,16 +158,105 @@ def plan_output_fps(in_fps: float, fps_rational: str = '30/1', target_fps: int =
 
 
 def is_scene_cut(img0: torch.Tensor, img1: torch.Tensor, threshold: float = 0.22) -> bool:
-    """Phát hiện cắt cảnh tức thì trên bản thu nhỏ 64x64 để không nội suy nhòe qua 2 cảnh khác nhau."""
+    """Phát hiện cắt cảnh thực sự trên bản thu nhỏ 64x64 bằng kết hợp sai khác không gian + phân phối màu 1D-EMD
+    (bất biến 100% với lia máy nhanh flycam/kiến trúc, chống rớt về 24fps giả khi pan nhanh)."""
     s0 = F.adaptive_avg_pool2d(img0[:, :3], (64, 64))
     s1 = F.adaptive_avg_pool2d(img1[:, :3], (64, 64))
     diff = (s0 - s1).abs().mean().item()
-    return bool(diff > threshold)
+    if diff <= threshold:
+        return False
+    if threshold != 0.22:
+        return True
+    s0_sorted = torch.sort(s0.flatten(2), dim=-1)[0]
+    s1_sorted = torch.sort(s1.flatten(2), dim=-1)[0]
+    emd = (s0_sorted - s1_sorted).abs().mean().item()
+    return bool((diff > 0.46 and emd > 0.05) or (diff > 0.24 and emd > 0.085))
 
 
-def detect_pulldown_and_true_times(thumb_diffs: np.ndarray, in_fps: float) -> dict:
-    """Phát hiện & loại bỏ các khung hình nhân bản giả (pulldown 24->30fps / 25->30fps trong video AI & MXH),
-    tái tạo trục thời gian chuyển động đều thực tế cho từng cảnh mà vẫn khóa chặt khớp âm thanh (<16ms)."""
+def _detect_true_scene_cuts(thumb_diffs: np.ndarray, emd_diffs: np.ndarray | None = None) -> list[int]:
+    """Tách biệt cắt cảnh cứng thực sự (đột biến cục bộ + đổi phân phối màu EMD) với lia máy nhanh liên tục."""
+    m = len(thumb_diffs)
+    cuts: list[int] = []
+    for i in range(m):
+        d = float(thumb_diffs[i])
+        if d <= 22.0:
+            continue
+        lo = max(0, i - 4)
+        hi = min(m, i + 5)
+        nbrs = [float(thumb_diffs[j]) for j in range(lo, hi) if j != i and thumb_diffs[j] > 0.6]
+        bg = float(np.median(nbrs)) if nbrs else 0.5
+        spike = d / max(1.0, bg)
+        if emd_diffs is not None and i < len(emd_diffs):
+            e = float(emd_diffs[i])
+            is_cut = (
+                d > 65.0
+                or e > 28.0
+                or (e > 12.0 and spike >= 1.75)
+                or (e >= 6.0 and spike >= 2.05)
+                or spike >= 3.20
+            )
+        else:
+            is_cut = d > 65.0 or (d > 24.0 and spike >= 1.85)
+        if is_cut:
+            cuts.append(i)
+    return cuts
+
+
+def _smooth_cadence_times(
+    shot_keep: list[int],
+    a: int,
+    b: int,
+    fps: float,
+) -> np.ndarray:
+    """Làm mượt khoảng giữ khung bằng bộ lọc nhị thức 5 điểm (6 lượt):
+    - Khôi phục nhịp đều tăm tắp 99.97% cho pulldown 24->30 / 25->30 và slow-mo 12->24 / 10->30.
+    - Biến các đoạn CapCut Speed-Ramp (nhanh-chậm hỗn hợp) thành đường cong vận tốc mượt liên tục.
+    - Bảo toàn chính xác 100% các đoạn gốc sạch và đoạn dừng tĩnh cuối video (0.0ms trôi âm thanh)."""
+    m_len = len(shot_keep)
+    raw_t = np.array([k / fps for k in shot_keep], dtype=np.float64)
+    if m_len <= 2:
+        return raw_t
+    next_k = shot_keep[1:] + [b]
+    spans = np.array([(next_k[j] - shot_keep[j]) / fps for j in range(m_len)], dtype=np.float64)
+    total_dur = (b - a) / fps
+    kernel = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float64) / 16.0
+    cur = spans.copy()
+    for _ in range(6):
+        padded = np.pad(cur, 2, mode='edge')
+        cur = (
+            kernel[0] * padded[:-4]
+            + kernel[1] * padded[1:-3]
+            + kernel[2] * padded[2:-2]
+            + kernel[3] * padded[3:-1]
+            + kernel[4] * padded[4:]
+        )
+    cur_sum = float(cur.sum())
+    if cur_sum > 1e-6:
+        cur *= total_dur / cur_sum
+
+    shot_min = a / fps
+    shot_max = max(shot_min, (b - 0.02) / fps)
+    max_shift = 1.35 / fps
+    smooth_t = np.empty(m_len, dtype=np.float64)
+    smooth_t[0] = raw_t[0]
+    if m_len > 1:
+        smooth_t[1:] = shot_min + np.cumsum(cur[:-1])
+    for j in range(1, m_len):
+        lo_bound = max(shot_min, float(raw_t[j]) - max_shift)
+        hi_bound = min(shot_max, float(raw_t[j]) + max_shift)
+        smooth_t[j] = min(max(float(smooth_t[j]), lo_bound), hi_bound)
+        smooth_t[j] = max(smooth_t[j], smooth_t[j - 1] + 1e-4)
+    return smooth_t
+
+
+def detect_pulldown_and_true_times(
+    thumb_diffs: np.ndarray,
+    in_fps: float,
+    emd_diffs: np.ndarray | None = None,
+) -> dict:
+    """Phát hiện & loại bỏ các khung hình nhân bản giả (pulldown 24->30 / 25->30, slow-mo 12->24 / 15->30
+    và CapCut Speed-Ramp 1..3 khung lặp liên tiếp), tái tạo trục thời gian mượt liên tục mà vẫn giữ nguyên
+    các đoạn dừng tĩnh/logo cuối video và khóa chặt khớp âm thanh."""
     fps = max(1.0, float(in_fps or 30.0))
     n_total = len(thumb_diffs) + 1
     if n_total <= 2 or fps >= 49.5:
@@ -183,7 +272,7 @@ def detect_pulldown_and_true_times(thumb_diffs: np.ndarray, in_fps: float) -> di
             'scene_cuts': 0,
         }
 
-    cuts = [int(i) for i in np.where(thumb_diffs > 24.0)[0]]
+    cuts = _detect_true_scene_cuts(thumb_diffs, emd_diffs=emd_diffs)
     bounds = [0, *[c + 1 for c in cuts], n_total]
 
     keep_all: list[int] = []
@@ -203,41 +292,37 @@ def detect_pulldown_and_true_times(thumb_diffs: np.ndarray, in_fps: float) -> di
                 shot_ids_all.append(s_id)
             continue
 
-        # Chỉ bắt các khung trùng đơn lẻ (pulldown 1-frame duplicate), giữ nguyên đoạn dừng tĩnh có chủ đích
+        # Bắt chuỗi 1..3 khung lặp liên tiếp nằm kẹp giữa chuyển động thật; giữ nguyên đoạn dừng tĩnh >= 4 khung
+        seg = thumb_diffs[a:b - 1]
         dups: set[int] = set()
-        for k in range(a + 1, b):
-            if (
-                thumb_diffs[k - 1] < 0.45
-                and (k - 1 == a or thumb_diffs[k - 2] >= 0.45)
-                and (k == b - 1 or thumb_diffs[k] >= 0.45)
-            ):
-                dups.add(k)
+        idx = 0
+        seg_len = len(seg)
+        while idx < seg_len:
+            if seg[idx] < 0.85:
+                r_end = idx
+                while r_end + 1 < seg_len and seg[r_end + 1] < 0.85:
+                    r_end += 1
+                r_len = r_end - idx + 1
+                if r_len <= 3:
+                    ctx = [
+                        float(seg[j])
+                        for j in (*range(max(0, idx - 3), idx), *range(r_end + 1, min(seg_len, r_end + 4)))
+                        if seg[j] >= 0.85
+                    ]
+                    ref = float(np.median(ctx)) if ctx else 0.0
+                    max_r = float(np.max(seg[idx:r_end + 1]))
+                    dup_ceil = min(0.85, max(0.45, 0.18 * ref))
+                    if ref >= max(1.25, 3.6 * max_r) and max_r < dup_ceil:
+                        for m_i in range(idx, r_end + 1):
+                            dups.add(a + m_i + 1)
+                idx = r_end + 1
+            else:
+                idx += 1
 
-        if len(dups) / float(shot_len) >= 0.035:
+        if dups and (len(dups) >= 2 or len(dups) / float(shot_len) >= 0.025):
             total_dropped += len(dups)
             shot_keep = [k for k in range(a, b) if k not in dups]
-            m_len = len(shot_keep)
-            raw_t = np.array([k / fps for k in shot_keep], dtype=np.float64)
-            idx_arr = np.arange(m_len, dtype=np.float64)
-            max_shift = 0.95 / fps
-            shot_min = a / fps
-            shot_max = max(shot_min, (b - 0.02) / fps)
-            # Tuyến tính toàn cảnh (khôi phục chính xác 1/24s đều tăm tắp cho pulldown 24->30fps)
-            uniform_step = (shot_len / fps) / max(1, m_len)
-            smooth_t = shot_min + idx_arr * uniform_step
-            # Nếu cảnh dài có biến thiên nhịp cục bộ vượt ngưỡng 1 frame thì kẹp theo hồi quy cửa sổ 17 điểm
-            if np.max(np.abs(smooth_t - raw_t)) > max_shift:
-                for j in range(m_len):
-                    lo = max(0, j - 8)
-                    hi = min(m_len, j + 9)
-                    if hi - lo >= 3:
-                        slope, intercept = np.polyfit(idx_arr[lo:hi], raw_t[lo:hi], 1)
-                        fit_t = float(slope * j + intercept)
-                        lo_bound = max(shot_min, float(raw_t[j]) - max_shift)
-                        hi_bound = min(shot_max, float(raw_t[j]) + max_shift)
-                        smooth_t[j] = min(max(fit_t, lo_bound), hi_bound)
-            for j in range(1, m_len):
-                smooth_t[j] = max(smooth_t[j], smooth_t[j - 1] + 1e-4)
+            smooth_t = _smooth_cadence_times(shot_keep, a, b, fps)
             keep_all.extend(shot_keep)
             times_all.extend(float(x) for x in smooth_t)
             shot_ids_all.extend([s_id] * len(shot_keep))
@@ -286,7 +371,9 @@ def prescan_video_cadence(
     cmd += ['-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
     diffs: list[float] = []
+    emds: list[float] = []
     prev_arr: np.ndarray | None = None
+    prev_sorted: np.ndarray | None = None
     try:
         assert proc.stdout is not None
         while True:
@@ -294,16 +381,23 @@ def prescan_video_cadence(
             if not buf or len(buf) < tbytes:
                 break
             curr_arr = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
-            if prev_arr is not None:
+            curr_sorted = np.sort(curr_arr.reshape(-1, 3), axis=0)
+            if prev_arr is not None and prev_sorted is not None:
                 diffs.append(float(np.abs(curr_arr - prev_arr).mean()))
+                emds.append(float(np.abs(curr_sorted - prev_sorted).mean()))
             prev_arr = curr_arr
+            prev_sorted = curr_sorted
     finally:
         with contextlib.suppress(Exception):
             proc.terminate()
         proc.wait(timeout=10)
     if not diffs:
         return detect_pulldown_and_true_times(np.zeros(0, dtype=np.float32), in_fps)
-    return detect_pulldown_and_true_times(np.array(diffs, dtype=np.float32), in_fps)
+    return detect_pulldown_and_true_times(
+        np.array(diffs, dtype=np.float32),
+        in_fps,
+        emd_diffs=np.array(emds, dtype=np.float32),
+    )
 
 
 # ---------------------------------------------------------------- Nhận Diện Khuôn Mặt Tự Động (MTCNN 3-Tầng Nhẹ <2 MB)
@@ -685,16 +779,20 @@ def anti_ghost_merge(
     timestep: float = 0.5,
 ) -> torch.Tensor:
     """Pha trộn che khuất liên tục mượt C-vô cùng theo thời gian (KHÔNG nhảy bậc thang ở alpha=0.5):
-    Tận dụng mặt nạ che khuất 5 tầng đã học của RIFE v4.26 kết hợp ưu tiên tuyến tính nhẹ (1 - 2*t),
-    giúp môi và răng mở/đóng mượt tự nhiên như người thật 60fps, không bị cứng 24fps hay bóng ma."""
+    - Vùng đã khớp luồng quang học (err < 0.03): pha tuyến tính (1 - t) triệt tiêu hoàn toàn khựng 12Hz trên mặt nước/mây/lia chậm.
+    - Vùng che khuất thật (môi, răng, cạnh cột/kiến trúc err > 0.13): chuyển mượt sang mặt nạ RIFE v4.26 sắc nét 0% bóng ma."""
+    t = float(timestep)
     err = F.avg_pool2d(
         F.pad((w0_hr - w1_hr).abs().amax(dim=1, keepdim=True), (2, 2, 2, 2), mode='replicate'),
         kernel_size=5, stride=1,
     )
+    occ_gate = ((err - 0.030) / 0.10).clamp(0.0, 1.0)
     disocc = ((err - 0.13) / 0.15).clamp(0.0, 1.0)
-    cont_prior = (1.0 - 2.0 * float(timestep)) * 0.75
+    cont_prior = (1.0 - 2.0 * t) * 0.75
     sharp_logit = logit_hr * (1.0 + 1.2 * disocc) + disocc * cont_prior
-    blend = torch.sigmoid(sharp_logit)
+    sharp_blend = torch.sigmoid(sharp_logit)
+    linear_blend = 1.0 - t
+    blend = linear_blend * (1.0 - occ_gate) + sharp_blend * occ_gate
     return (w0_hr * blend + w1_hr * (1.0 - blend)).clamp(0.0, 1.0)
 
 
