@@ -765,6 +765,44 @@ def start_inpaint_job(video_path: Path, boxes: list[dict], preview_start=None, p
     return job
 
 
+def start_upscale_job(video_path: Path, preset: str = '4k', target_fps: int = 60, thumbnail: str | None = None):
+    preset_norm = '2k' if str(preset or '').lower() == '2k' else '4k'
+    fps_val = int(target_fps or 60)
+    badge = f'{preset_norm.upper()} {fps_val}' if fps_val > 0 else f'AI {preset_norm.upper()}'
+    thumb = thumbnail
+    if not thumb:
+        with contextlib.suppress(Exception):
+            rel = os.path.relpath(str(video_path), download_folder()).replace('\\', '/')
+            if not rel.startswith('..'):
+                thumb = f'/api/library/thumb?path={urllib.parse.quote(rel)}&v={int(video_path.stat().st_mtime)}'
+    job = {
+        'id': uuid.uuid4().hex[:10],
+        'url': str(video_path),
+        'source_file': str(video_path),
+        'title': f'✨ Nâng nét {preset_norm.upper()} · {fps_val}fps: {video_path.name}',
+        'thumbnail': thumb,
+        'mode': 'upscale',
+        'quality': badge,
+        'status': 'processing',
+        'stage': f'Đang khởi động GPU nâng nét {preset_norm.upper()} · {fps_val}fps…',
+        'percent': 1,
+        'cancel': False,
+        'folder': str(video_path.parent),
+        'is_preview': False,
+        'created': time.time(),
+        'updated': time.time(),
+        'options': {'preset': preset_norm, 'target_fps': fps_val},
+    }
+    with jobs_lock:
+        jobs[job['id']] = job
+    threading.Thread(
+        target=inpaint.run_upscale_job,
+        args=(job, video_path, preset_norm, update_job, fps_val),
+        daemon=True,
+    ).start()
+    return job
+
+
 def public_job(job):
     data = {k: v for k, v in job.items() if k != 'cancel' and not k.startswith('_')}
     paths = list((job.get('_files') or {}).values())
@@ -1227,6 +1265,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({'error': 'File video gốc không còn tồn tại'}, 404)
                 j = start_inpaint_job(src, old.get('options', {}).get('boxes') or [])
                 return self.send_json(public_job(j))
+            if old.get('mode') == 'upscale':
+                src = Path(old.get('source_file') or '')
+                if not src.is_file():
+                    return self.send_json({'error': 'File video gốc không còn tồn tại'}, 404)
+                opts = old.get('options') or {}
+                j = start_upscale_job(
+                    src,
+                    preset=opts.get('preset') or '4k',
+                    target_fps=int(opts.get('target_fps') or 60),
+                    thumbnail=old.get('thumbnail'),
+                )
+                return self.send_json(public_job(j))
             self.send_json(public_job(start_job(old['url'], old['options'], {'title': old['title'], 'thumbnail': old.get('thumbnail')})))
 
         elif path == '/api/inpaint/setup':
@@ -1257,6 +1307,22 @@ class Handler(BaseHTTPRequestHandler):
                 preview_start=float(p_start) if p_start is not None else None,
                 preview_duration=float(p_dur) if p_dur is not None else None,
             )
+            self.send_json(public_job(job))
+
+        elif path == '/api/upscale/start':
+            src_job_id = data.get('job_id') or ''
+            fp = self.resolve_inpaint_source(data.get('path') or '', src_job_id)
+            if not fp:
+                return self.send_json({'error': 'Không tìm thấy file video để nâng nét'}, 404)
+            preset = '2k' if str(data.get('preset') or '').lower() == '2k' else '4k'
+            target_fps = int(data.get('target_fps') or 60)
+            src_thumb = None
+            if src_job_id:
+                with jobs_lock:
+                    src_job = jobs.get(src_job_id)
+                    if src_job:
+                        src_thumb = src_job.get('thumbnail')
+            job = start_upscale_job(fp, preset=preset, target_fps=target_fps, thumbnail=src_thumb)
             self.send_json(public_job(job))
 
         elif path == '/api/update/check':
@@ -1862,6 +1928,8 @@ def main():
             raise RuntimeError(f'Missing GUI HTML in {BASE_DIR}')
         if not inpaint.worker_script_path().is_file():
             raise RuntimeError(f'Missing ProPainter worker script in {BASE_DIR}')
+        if not inpaint.upscale_worker_script_path().is_file():
+            raise RuntimeError(f'Missing Upscale worker script in {BASE_DIR}')
         import Cryptodome  # noqa: F401
         import brotli  # noqa: F401
         import certifi as _cf

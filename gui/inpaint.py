@@ -41,6 +41,32 @@ WEIGHT_FILES = (
     ('recurrent_flow_completion.pth', 76_000_000),
     ('ProPainter.pth', 150_000_000),
 )
+UPSCALE_WEIGHT_FILES = (
+    (
+        '2xNomosUni_compact_multijpg.pth',
+        1_220_000,
+        ('https://github.com/Phhofm/models/releases/download/2xNomosUni_compact_multijpg/2xNomosUni_compact_multijpg.pth',),
+    ),
+    (
+        'realesr-general-x4v3.pth',
+        4_885_000,
+        ('https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth',),
+    ),
+    (
+        'realesr-general-wdn-x4v3.pth',
+        4_885_000,
+        ('https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth',),
+    ),
+    (
+        'rife49.pth',
+        21_345_000,
+        (
+            'https://huggingface.co/marduk191/rife/resolve/main/rife49.pth',
+            'https://huggingface.co/hfmaster/models-moved/resolve/main/rife/rife49.pth',
+            'https://huggingface.co/MachineDelusions/RIFE/resolve/main/rife49.pth',
+        ),
+    ),
+)
 REQUIRED_PKGS = ('torch', 'torchvision', 'einops', 'scipy', 'PIL', 'numpy')
 
 _install_lock = threading.Lock()
@@ -59,6 +85,14 @@ def worker_script_path() -> Path:
     else:
         base = Path(__file__).resolve().parent
     return base / 'propainter_worker.py'
+
+
+def upscale_worker_script_path() -> Path:
+    if getattr(sys, 'frozen', False):
+        base = Path(sys._MEIPASS) / 'gui'
+    else:
+        base = Path(__file__).resolve().parent
+    return base / 'upscale_worker.py'
 
 
 def invalidate_runtime_cache():
@@ -86,6 +120,25 @@ def build_output_path(video_path: str | Path) -> Path:
     n = 2
     while True:
         cand = src.with_name(f'{base_stem} [clean {n}].mp4')
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+def build_upscale_output_path(video_path: str | Path, preset: str = '4k', fps_tag: str = '60fps') -> Path:
+    src = Path(video_path)
+    base_stem = src.stem
+    for suffix in (' [2K 60fps]', ' [4K 60fps]', ' [2K]', ' [4K]'):
+        if base_stem.endswith(suffix):
+            base_stem = base_stem[:-len(suffix)]
+            break
+    tag = f'{str(preset or "4k").upper()} {fps_tag}'.strip()
+    cand = src.with_name(f'{base_stem} [{tag}].mp4')
+    if not cand.exists():
+        return cand
+    n = 2
+    while True:
+        cand = src.with_name(f'{base_stem} [{tag} {n}].mp4')
         if not cand.exists():
             return cand
         n += 1
@@ -275,6 +328,36 @@ def _patch_propainter_no_cv2(p_dir: Path):
         )
 
 
+def _ensure_python_runtime_unlocked(_report) -> dict:
+    AI_DIR.mkdir(parents=True, exist_ok=True)
+    rt = discover_ai_python(AI_DIR)
+    if not rt:
+        _report('Đang khởi tạo môi trường AI Python (lần đầu sử dụng)…', 5)
+        uv_bin = _ensure_uv_binary(AI_DIR)
+        venv_dir = AI_DIR / 'venv'
+        subprocess.run(
+            [uv_bin, 'venv', '--python', '3.12', str(venv_dir)],
+            check=True, capture_output=True, creationflags=NO_WINDOW,
+        )
+        py_exe = venv_dir / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python3')
+        dev, _ = _detect_gpu_label()
+        _report('Đang tải thư viện PyTorch GPU cho AI Engine…', 15)
+        torch_cmd = [uv_bin, 'pip', 'install', '--python', str(py_exe), 'torch', 'torchvision']
+        if os.name == 'nt' and dev == 'cuda':
+            torch_cmd += ['--index-url', 'https://download.pytorch.org/whl/cu128']
+        subprocess.run(torch_cmd, check=True, capture_output=True, creationflags=NO_WINDOW)
+        _report('Đang cài đặt thư viện xử lý hình thái học (SciPy, Einops, Pillow)…', 40)
+        subprocess.run(
+            [uv_bin, 'pip', 'install', '--python', str(py_exe), 'einops', 'scipy', 'numpy', 'pillow'],
+            check=True, capture_output=True, creationflags=NO_WINDOW,
+        )
+        invalidate_runtime_cache()
+        rt = discover_ai_python(AI_DIR)
+        if not rt:
+            raise RuntimeError('Không khởi tạo được môi trường AI Python')
+    return rt
+
+
 def ensure_ai_engine(progress_cb=None) -> dict:
     """Đảm bảo cả Python AI runtime lẫn bộ trọng số ProPainter đã sẵn sàng."""
     def _report(stage: str, pct: float):
@@ -284,32 +367,7 @@ def ensure_ai_engine(progress_cb=None) -> dict:
 
     with _install_lock:
         try:
-            AI_DIR.mkdir(parents=True, exist_ok=True)
-            rt = discover_ai_python(AI_DIR)
-            if not rt:
-                _report('Đang khởi tạo môi trường AI Python (lần đầu sử dụng)…', 5)
-                uv_bin = _ensure_uv_binary(AI_DIR)
-                venv_dir = AI_DIR / 'venv'
-                subprocess.run(
-                    [uv_bin, 'venv', '--python', '3.12', str(venv_dir)],
-                    check=True, capture_output=True, creationflags=NO_WINDOW,
-                )
-                py_exe = venv_dir / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python3')
-                dev, _ = _detect_gpu_label()
-                _report('Đang tải thư viện PyTorch GPU cho AI Engine…', 15)
-                torch_cmd = [uv_bin, 'pip', 'install', '--python', str(py_exe), 'torch', 'torchvision']
-                if os.name == 'nt' and dev == 'cuda':
-                    torch_cmd += ['--index-url', 'https://download.pytorch.org/whl/cu128']
-                subprocess.run(torch_cmd, check=True, capture_output=True, creationflags=NO_WINDOW)
-                _report('Đang cài đặt thư viện xử lý hình thái học (SciPy, Einops, Pillow)…', 40)
-                subprocess.run(
-                    [uv_bin, 'pip', 'install', '--python', str(py_exe), 'einops', 'scipy', 'numpy', 'pillow'],
-                    check=True, capture_output=True, creationflags=NO_WINDOW,
-                )
-                invalidate_runtime_cache()
-                rt = discover_ai_python(AI_DIR)
-                if not rt:
-                    raise RuntimeError('Không khởi tạo được môi trường AI Python')
+            rt = _ensure_python_runtime_unlocked(_report)
 
             p_dir, w_dir = propainter_paths(AI_DIR)
             if not (p_dir / 'model' / 'propainter.py').is_file():
@@ -526,6 +584,149 @@ def run_inpaint_job(
         else:
             done_fields['preview_file'] = out_path.name
         update_job_fn(job, **done_fields)
+    except Exception as e:
+        if proc and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+        update_job_fn(job, status='cancelled' if job.get('cancel') else 'error', error=str(e)[:500], stage=None)
+
+
+# ---------------------------------------------------------------- Nâng Nét AI 2K/4K + Mượt 60fps (RIFE v4.9)
+def upscale_weights_dir(ai_dir: Path | None = None) -> Path:
+    return (ai_dir or AI_DIR) / 'weights_upscale'
+
+
+def ensure_upscale_engine(progress_cb=None) -> tuple[dict, Path]:
+    """Đảm bảo Python AI runtime và bộ trọng số nhẹ (~32 MB: 2xNomosUni + RealESR-v3 + RIFE v4.9) đã sẵn sàng."""
+    def _report(stage: str, pct: float):
+        _engine_state.update(installing=True, stage=stage, progress=round(pct, 1), error=None)
+        if progress_cb:
+            progress_cb(stage, pct)
+
+    with _install_lock:
+        try:
+            rt = _ensure_python_runtime_unlocked(_report)
+            w_dir = upscale_weights_dir(AI_DIR)
+            w_dir.mkdir(parents=True, exist_ok=True)
+            total_w = sum(sz for _, sz, _ in UPSCALE_WEIGHT_FILES)
+            done_prev = 0
+            for name, approx_sz, urls in UPSCALE_WEIGHT_FILES:
+                target_w = w_dir / name
+                if target_w.is_file() and target_w.stat().st_size > 200_000:
+                    done_prev += approx_sz
+                    continue
+
+                last_pct = [-1.0]
+
+                def _on_b(done: int, total: int, _prev=done_prev, _nm=name, _lp=last_pct):
+                    frac = min(1.0, (_prev + done) / max(1, total_w))
+                    pct_now = 45 + 53 * frac
+                    if pct_now - _lp[0] >= 0.5:
+                        _lp[0] = pct_now
+                        _report(f'Đang tải model nâng nét {_nm} ({done // (1024 * 1024)} MB)…', pct_now)
+
+                last_err = None
+                for url in urls:
+                    try:
+                        _download_with_progress(url, target_w, on_bytes=_on_b)
+                        last_err = None
+                        break
+                    except Exception as err:
+                        last_err = err
+                if last_err is not None:
+                    raise RuntimeError(f'Không tải được model {name}: {last_err}')
+                done_prev += approx_sz
+
+            _engine_state.update(installing=False, progress=100, stage='Sẵn sàng', error=None)
+            return rt, w_dir
+        except Exception as e:
+            _engine_state.update(installing=False, error=str(e)[:400])
+            raise
+
+
+def run_upscale_job(
+    job: dict,
+    video_path: Path,
+    preset: str,
+    update_job_fn,
+    target_fps: int = 60,
+):
+    """Chạy tiến trình GPU nâng nét 2K/4K + nội suy mượt 60fps, cập nhật tiến độ trực tiếp lên Studio."""
+    proc = None
+    try:
+        preset_norm = '2k' if str(preset or '').lower() == '2k' else '4k'
+        fps_tag = f'{int(target_fps)}fps' if target_fps and target_fps > 0 else ''
+        update_job_fn(job, status='processing', percent=1, stage=f'Đang kiểm tra AI Engine ({preset_norm.upper()} · {fps_tag})…')
+        rt, w_dir = ensure_upscale_engine(
+            progress_cb=lambda stg, pct: update_job_fn(job, status='processing', stage=stg, percent=min(15, pct * 0.15)),
+        )
+        out_path = build_upscale_output_path(video_path, preset_norm, fps_tag=fps_tag)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / 'upscale_spec.json'
+            spec_path.write_text(json.dumps({
+                'video_path': str(video_path),
+                'output_path': str(out_path),
+                'weights_dir': str(w_dir),
+                'ffmpeg': shutil.which('ffmpeg') or 'ffmpeg',
+                'ffprobe': shutil.which('ffprobe') or 'ffprobe',
+                'preset': preset_norm,
+                'target_fps': int(target_fps),
+                'device': 'auto',
+                'fp16': True,
+            }, ensure_ascii=False), encoding='utf-8')
+
+            cmd = [rt['python'], str(upscale_worker_script_path()), '--spec', str(spec_path)]
+            env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace', env=env, creationflags=NO_WINDOW,
+            )
+            tail_lines: list[str] = []
+            result_meta = None
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if job.get('cancel'):
+                    proc.terminate()
+                    update_job_fn(job, status='cancelled', stage=None)
+                    return
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith('STUDIO_PROGRESS:'):
+                    with contextlib.suppress(ValueError):
+                        ev = json.loads(line.removeprefix('STUDIO_PROGRESS:'))
+                        fields = {'status': 'processing'}
+                        if ev.get('stage'):
+                            fields['stage'] = ev['stage']
+                        if ev.get('percent') is not None:
+                            fields['percent'] = ev['percent']
+                        if ev.get('result'):
+                            result_meta = ev['result']
+                        update_job_fn(job, **fields)
+                else:
+                    tail_lines.append(line)
+                    if len(tail_lines) > 25:
+                        tail_lines.pop(0)
+            proc.wait()
+
+        if job.get('cancel'):
+            update_job_fn(job, status='cancelled', stage=None)
+            return
+        if proc.returncode != 0 or not out_path.is_file():
+            err_msg = '\n'.join(tail_lines[-6:]) or 'Tiến trình nâng nét 2K/4K kết thúc với lỗi không xác định'
+            update_job_fn(job, status='error', error=err_msg[:500], stage=None)
+            return
+
+        job.setdefault('_files', {})[uuid.uuid4().hex[:8]] = str(out_path)
+        update_job_fn(
+            job,
+            status='done',
+            percent=100,
+            stage=None,
+            filepath=str(out_path),
+            upscale_result=result_meta,
+        )
     except Exception as e:
         if proc and proc.poll() is None:
             with contextlib.suppress(Exception):

@@ -612,6 +612,10 @@
   .btn-ai-mini { height: 32px; padding: 0 11px; border-radius: 9px; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex: none; background: linear-gradient(135deg, rgba(21,164,207,.2), rgba(47,234,116,.22)); border: 1px solid rgba(47,234,116,.45); color: #9ff7be; }
   .btn-ai-mini svg { width: 14px; height: 14px; flex: none; }
   .btn-ai-mini:hover { filter: brightness(1.15); border-color: #2fea74; color: #fff; }
+  .btn-up-mini { background: linear-gradient(135deg, rgba(21,164,207,.28), rgba(47,234,116,.14)); border-color: rgba(21,164,207,.55); color: #aee9ff; }
+  .btn-up-mini:hover { border-color: #15a4cf; color: #fff; }
+  .fai-bar { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 9px; }
+  .fai-bar .btn-ai-mini { height: 28px; padding: 0 8px; font-size: 11.5px; border-radius: 8px; }
   @media (max-width: 860px) { .inp-grid { grid-template-columns: 1fr; max-height: 88vh; overflow-y: auto; } .inp-right { overflow: visible; } }
 </style>
 </head>
@@ -1063,10 +1067,12 @@ function jobHtml(j) {
     if (j.eta != null) stats.push(`<span>còn ${fmtDur(j.eta)}</span>`);
   }
   if (j.playlist_count > 1 && j.playlist_index) stats.push(`<span>Mục ${j.playlist_index}/${j.playlist_count}</span>`);
-  const kind = j.mode === 'inpaint' ? 'AI CLEAN'
+  const kind = j.mode === 'upscale' ? (j.quality || 'AI 4K')
+    : j.mode === 'inpaint' ? 'AI CLEAN'
     : j.mode === 'audio' ? (j.audio_format === 'best' ? 'AUDIO' : (j.audio_format || 'mp3').toUpperCase())
     : (j.quality && j.quality !== 'best' ? label(+j.quality) : 'BEST');
   const canInpaint = j.status === 'done' && j.mode !== 'audio' && !j.is_preview && j.file_paths?.length;
+  const donePreset = j.mode === 'upscale' ? j.options?.preset : '';
   const showCurr = j.current_title && j.current_title !== j.title;
   return `
     <div class="jt">${j.thumbnail ? `<img src="${esc(j.thumbnail)}" referrerpolicy="no-referrer" alt="" onerror="this.remove()">` : ''}<span class="kind">${esc(kind)}</span></div>
@@ -1081,6 +1087,8 @@ function jobHtml(j) {
         `<a class="btn btn-ghost btn-sm" href="/api/file?id=${encodeURIComponent(j.id)}&n=${i}" download title="${esc(n)}">${ICON.save} ${j.file_names.length > 1 ? esc(n) : 'Lưu về thiết bị'}</a>`).join('')}</div>` : ''}
     </div>
     <div class="ctrl">
+      ${canInpaint && donePreset !== '2k' ? `<button class="btn-ai-mini btn-up-mini" data-act="upscale-2k" title="Nâng nét AI 2K + nội suy mượt 60fps bằng GPU (0% biến dạng)">✨ 2K · 60fps</button>` : ''}
+      ${canInpaint && donePreset !== '4k' ? `<button class="btn-ai-mini btn-up-mini" data-act="upscale-4k" title="Nâng nét AI 4K + nội suy mượt 60fps bằng GPU (0% biến dạng)">✨ 4K · 60fps</button>` : ''}
       ${canInpaint ? `<button class="btn-ai-mini" data-act="inpaint" title="Xóa logo / chữ ký in cứng bằng ProPainter AI">${ICON.wand} Xóa logo AI</button>` : ''}
       ${active(j) ? `<button class="icon-btn" data-act="cancel" title="Huỷ">${ICON.stop}</button>` : ''}
       ${['error', 'cancelled'].includes(j.status) ? `<button class="icon-btn" data-act="retry" title="Thử lại">${ICON.retry}</button>` : ''}
@@ -1124,6 +1132,11 @@ $('#jobs').onclick = async e => {
     if (b.dataset.act === 'inpaint') {
       const j = (state.lastJobs || []).find(x => x.id === id);
       openInpaintStudio({ jobId: id, name: j?.file_names?.slice(-1)[0] || j?.title || 'Video' });
+      return;
+    }
+    if (b.dataset.act === 'upscale-2k' || b.dataset.act === 'upscale-4k') {
+      const preset = b.dataset.act === 'upscale-2k' ? '2k' : '4k';
+      await triggerQuickUpscale({ jobId: id, preset, btn: b });
       return;
     }
     if (b.dataset.act === 'cancel') await api('/api/cancel', { id });
@@ -1279,8 +1292,12 @@ function renderLibrary() {
         <div class="fname" title="${esc(f.name)}">${esc(f.name.replace(/\.[^.]+$/, ''))}</div>
         <div class="fmeta"><span>${fmtSize(f.size)}</span><span title="Thời điểm tải về">${fmtWhen(f.added)}</span></div>
         <div class="fpath" data-act="reveal" title="${esc(f.full_path)}">${LI.folderSm}<span>${esc(f.dir_path)}</span></div>
+        ${f.kind === 'video' ? `<div class="fai-bar">
+          <button class="btn-ai-mini btn-up-mini" data-act="upscale-2k" title="Nâng nét AI 2K + nội suy mượt 60fps bằng GPU">✨ 2K · 60fps</button>
+          <button class="btn-ai-mini btn-up-mini" data-act="upscale-4k" title="Nâng nét AI 4K + nội suy mượt 60fps bằng GPU">✨ 4K · 60fps</button>
+          <button class="btn-ai-mini" data-act="inpaint" title="Xóa logo / chữ ký in cứng bằng ProPainter AI">${ICON.wand} Xóa logo</button>
+        </div>` : ''}
         <div class="factions">
-          ${f.kind === 'video' ? `<button class="btn-ai-mini" data-act="inpaint" title="Xóa logo / chữ ký in cứng bằng ProPainter AI">${ICON.wand} Xóa logo</button>` : ''}
           <a class="icon-btn" href="/api/library/download?path=${qp(f.path)}" download title="Lưu về thiết bị">${ICON.save}</a>
           <button class="icon-btn local-only" data-act="reveal" title="Mở trong thư mục">${ICON.folder}</button>
           <button class="icon-btn" data-act="rename" title="Đổi tên">${LI.rename}</button>
@@ -1299,12 +1316,14 @@ function openPlayer(f) {
     ? `<img class="cover" src="/api/library/thumb?path=${qp(f.path)}&v=${f.mtime}" alt="" onerror="this.remove()"><audio controls autoplay src="${src}"></audio>`
     : `<video controls autoplay playsinline src="${src}"></video>`;
   modalBox.innerHTML = `${media}<div class="cap"><b title="${esc(f.name)}">${esc(f.name)}</b>
-    ${f.kind === 'video' ? `<button class="btn-ai-mini" id="plInpaint">${ICON.wand} Xóa logo AI</button>` : ''}
+    ${f.kind === 'video' ? `<button class="btn-ai-mini btn-up-mini" id="plUp2k">✨ 2K · 60fps</button><button class="btn-ai-mini btn-up-mini" id="plUp4k">✨ 4K · 60fps</button><button class="btn-ai-mini" id="plInpaint">${ICON.wand} Xóa logo AI</button>` : ''}
     <a class="btn btn-ghost btn-sm" href="/api/library/download?path=${qp(f.path)}" download>${ICON.save} Lưu</a>
     <button class="btn btn-ghost btn-sm" id="plClose">Đóng</button></div>`;
   modal.hidden = false;
   $('#plClose').onclick = closeModal;
   if ($('#plInpaint')) $('#plInpaint').onclick = () => { closeModal(); openInpaintStudio({ path: f.path, name: f.name }); };
+  if ($('#plUp2k')) $('#plUp2k').onclick = () => { closeModal(); triggerQuickUpscale({ path: f.path, preset: '2k' }); };
+  if ($('#plUp4k')) $('#plUp4k').onclick = () => { closeModal(); triggerQuickUpscale({ path: f.path, preset: '4k' }); };
   const el = modalBox.querySelector('video,audio');
   el.onerror = () => {
     const cap = modalBox.querySelector('.cap b');
@@ -1655,6 +1674,21 @@ async function openInpaintStudio({ path = '', jobId = '', name = 'Video' }) {
   };
 }
 
+async function triggerQuickUpscale({ path = '', jobId = '', preset = '4k', btn = null }) {
+  if (btn) btn.disabled = true;
+  try {
+    await api('/api/upscale/start', { path, job_id: jobId, preset, target_fps: 60 });
+    showView('download');
+    await refreshJobs();
+    toast(`✨ Đang nâng nét ${preset.toUpperCase()} · 60fps bằng GPU — xem tiến độ ở Danh sách tải`);
+    setTimeout(() => $('#jobs')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 $('#libGrid').onclick = async e => {
   const card = e.target.closest('.fcard'); if (!card) return;
   const f = lib.files.find(x => x.path === card.dataset.path); if (!f) return;
@@ -1666,6 +1700,9 @@ $('#libGrid').onclick = async e => {
   try {
     if (act === 'play') openPlayer(f);
     if (act === 'inpaint') openInpaintStudio({ path: f.path, name: f.name });
+    if (act === 'upscale-2k' || act === 'upscale-4k') {
+      await triggerQuickUpscale({ path: f.path, preset: act === 'upscale-2k' ? '2k' : '4k', btn: e.target.closest('button') });
+    }
     if (act === 'reveal') await api('/api/library/reveal', { path: f.path });
     if (act === 'rename') {
       const name = await dialog({ title: 'Đổi tên file', input: f.name, ok: 'Đổi tên' });
