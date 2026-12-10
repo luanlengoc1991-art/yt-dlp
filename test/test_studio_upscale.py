@@ -181,6 +181,27 @@ class TestUpscaleGeometryAndSchedule(unittest.TestCase):
         m_occ = uw.anti_ghost_merge(occ0, occ1, torch.full((1, 1, 16, 16), 3.5), timestep=0.4).mean().item()
         self.assertGreater(m_occ, 0.77)
 
+    def test_arc_length_retiming_allocates_wider_interval_to_dropped_frame_double_jumps(self):
+        import numpy as np
+        # Freeze-then-double-jump cadence (30fps -> 24fps NLE conversion: 4.5, 4.5, 9.0, 0.02, 4.5, 9.0, 0.02...)
+        pattern = [4.5, 4.5, 9.0, 0.02, 4.5, 9.0, 0.02] * 4
+        diffs = np.array(pattern, dtype=np.float32)
+        plan = uw.detect_pulldown_and_true_times(diffs, in_fps=24.0)
+        self.assertEqual(plan['dropped_dups'], 8)
+        kept = plan['keep_indices']
+        times = plan['true_times']
+        # Check intervals corresponding to 9.0 double-jumps vs 4.5 single-steps
+        double_dts = []
+        single_dts = []
+        for j in range(2, len(kept) - 2):
+            step_m = float(diffs[kept[j]:kept[j + 1]].sum())
+            dt = times[j + 1] - times[j]
+            if step_m > 7.5:
+                double_dts.append(dt)
+            elif 3.5 <= step_m <= 5.5:
+                single_dts.append(dt)
+        self.assertGreater(float(np.mean(double_dts)), float(np.mean(single_dts)) * 1.35)
+
 
 class TestUpscaleNeuralAndFidelity(unittest.TestCase):
     def test_srvgg_tiled_matches_full_inference_and_fidelity_blend_locks_structure(self):

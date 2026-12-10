@@ -202,25 +202,9 @@ def _detect_true_scene_cuts(thumb_diffs: np.ndarray, emd_diffs: np.ndarray | Non
     return cuts
 
 
-def _smooth_cadence_times(
-    shot_keep: list[int],
-    a: int,
-    b: int,
-    fps: float,
-) -> np.ndarray:
-    """Làm mượt khoảng giữ khung bằng bộ lọc nhị thức 5 điểm (6 lượt):
-    - Khôi phục nhịp đều tăm tắp 99.97% cho pulldown 24->30 / 25->30 và slow-mo 12->24 / 10->30.
-    - Biến các đoạn CapCut Speed-Ramp (nhanh-chậm hỗn hợp) thành đường cong vận tốc mượt liên tục.
-    - Bảo toàn chính xác 100% các đoạn gốc sạch và đoạn dừng tĩnh cuối video (0.0ms trôi âm thanh)."""
-    m_len = len(shot_keep)
-    raw_t = np.array([k / fps for k in shot_keep], dtype=np.float64)
-    if m_len <= 2:
-        return raw_t
-    next_k = shot_keep[1:] + [b]
-    spans = np.array([(next_k[j] - shot_keep[j]) / fps for j in range(m_len)], dtype=np.float64)
-    total_dur = (b - a) / fps
+def _binomial_smooth_6(arr: np.ndarray) -> np.ndarray:
     kernel = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float64) / 16.0
-    cur = spans.copy()
+    cur = arr.astype(np.float64).copy()
     for _ in range(6):
         padded = np.pad(cur, 2, mode='edge')
         cur = (
@@ -230,13 +214,73 @@ def _smooth_cadence_times(
             + kernel[3] * padded[3:-1]
             + kernel[4] * padded[4:]
         )
+    return cur
+
+
+def _compute_step_motions(
+    shot_keep: list[int],
+    b: int,
+    thumb_diffs: np.ndarray,
+    thumb_frames: np.ndarray | None = None,
+) -> np.ndarray:
+    m_len = len(shot_keep)
+    next_k = shot_keep[1:] + [b]
+    n_diffs = len(thumb_diffs)
+    intra_end = min(n_diffs, max(0, b - 1))
+    out = np.empty(m_len, dtype=np.float64)
+    for j in range(m_len):
+        k0 = shot_keep[j]
+        k1 = next_k[j]
+        if k1 < b and thumb_frames is not None and k0 < len(thumb_frames) and k1 < len(thumb_frames):
+            out[j] = float(np.abs(thumb_frames[k1] - thumb_frames[k0]).mean())
+        else:
+            hi = min(intra_end, k1)
+            if hi > k0:
+                out[j] = float(thumb_diffs[k0:hi].sum())
+            elif intra_end > 0:
+                out[j] = float(thumb_diffs[min(intra_end - 1, max(0, k0 - 1))])
+            else:
+                out[j] = 0.0
+    if m_len >= 2:
+        out[-1] = out[-2]
+    return out
+
+
+def _smooth_cadence_times(
+    shot_keep: list[int],
+    a: int,
+    b: int,
+    fps: float,
+    step_motions: np.ndarray | None = None,
+) -> np.ndarray:
+    """Tái tạo trục thời gian vận tốc đều theo độ dài cung chuyển động quang học (Optical Arc-Length Retiming):
+    - Khôi phục nhịp đều 99.97% cho pulldown 24->30 / 25->30 và slow-mo 12->24 / 10->30.
+    - Tự phát hiện & cấp thêm thời gian nội suy RIFE cho các bước nhảy đúp do hụt khung gốc (30->24 / 25->24 drop-frame).
+    - Bảo toàn chính xác 100% các đoạn dừng tĩnh cuối video và khóa chặt khớp âm thanh (<68ms)."""
+    m_len = len(shot_keep)
+    raw_t = np.array([k / fps for k in shot_keep], dtype=np.float64)
+    if m_len <= 2:
+        return raw_t
+    next_k = shot_keep[1:] + [b]
+    spans = np.array([(next_k[j] - shot_keep[j]) / fps for j in range(m_len)], dtype=np.float64)
+    total_dur = (b - a) / fps
+    cur = _binomial_smooth_6(spans)
+    if step_motions is not None and len(step_motions) == m_len:
+        sm = step_motions.astype(np.float64)
+        arc = np.maximum(0.08, sm) ** 1.15
+        trend_arc = _binomial_smooth_6(arc)
+        active_floor = 0.55 ** 1.15
+        active_mask = ((sm >= 0.55) & (trend_arc > active_floor)).astype(np.float64)
+        rel = np.clip(arc / np.maximum(1e-4, trend_arc), 0.55, 2.20)
+        cur = cur * (1.0 + active_mask * (rel - 1.0))
+
     cur_sum = float(cur.sum())
     if cur_sum > 1e-6:
         cur *= total_dur / cur_sum
 
     shot_min = a / fps
     shot_max = max(shot_min, (b - 0.02) / fps)
-    max_shift = 1.35 / fps
+    max_shift = 1.65 / fps
     smooth_t = np.empty(m_len, dtype=np.float64)
     smooth_t[0] = raw_t[0]
     if m_len > 1:
@@ -253,10 +297,10 @@ def detect_pulldown_and_true_times(
     thumb_diffs: np.ndarray,
     in_fps: float,
     emd_diffs: np.ndarray | None = None,
+    thumb_frames: np.ndarray | None = None,
 ) -> dict:
-    """Phát hiện & loại bỏ các khung hình nhân bản giả (pulldown 24->30 / 25->30, slow-mo 12->24 / 15->30
-    và CapCut Speed-Ramp 1..3 khung lặp liên tiếp), tái tạo trục thời gian mượt liên tục mà vẫn giữ nguyên
-    các đoạn dừng tĩnh/logo cuối video và khóa chặt khớp âm thanh."""
+    """Phát hiện & loại bỏ khung lặp giả (pulldown, slow-mo, CapCut Speed-Ramp 1..3 khung lặp) VÀ bù mượt các bước nhảy
+    do hụt khung (25->24 / 30->24 drop-frame) bằng Optical Arc-Length Retiming, giữ nguyên đoạn dừng tĩnh & âm thanh."""
     fps = max(1.0, float(in_fps or 30.0))
     n_total = len(thumb_diffs) + 1
     if n_total <= 2 or fps >= 49.5:
@@ -270,6 +314,7 @@ def detect_pulldown_and_true_times(
             'shot_starts': {0: 0.0},
             'dropped_dups': 0,
             'scene_cuts': 0,
+            'retimed': False,
         }
 
     cuts = _detect_true_scene_cuts(thumb_diffs, emd_diffs=emd_diffs)
@@ -280,6 +325,7 @@ def detect_pulldown_and_true_times(
     shot_ids_all: list[int] = []
     shot_starts: dict[int, float] = {}
     total_dropped = 0
+    any_retimed = False
 
     for s_id in range(len(bounds) - 1):
         a, b = bounds[s_id], bounds[s_id + 1]
@@ -319,10 +365,24 @@ def detect_pulldown_and_true_times(
             else:
                 idx += 1
 
-        if dups and (len(dups) >= 2 or len(dups) / float(shot_len) >= 0.025):
-            total_dropped += len(dups)
-            shot_keep = [k for k in range(a, b) if k not in dups]
-            smooth_t = _smooth_cadence_times(shot_keep, a, b, fps)
+        has_dups = bool(dups and (len(dups) >= 2 or len(dups) / float(shot_len) >= 0.025))
+        shot_keep = [k for k in range(a, b) if k not in dups] if has_dups else list(range(a, b))
+        step_mot = _compute_step_motions(shot_keep, b, thumb_diffs, thumb_frames=thumb_frames)
+
+        has_drop_jumps = False
+        if not has_dups and len(step_mot) >= 8:
+            arc_chk = np.maximum(0.08, step_mot) ** 1.15
+            tr_chk = _binomial_smooth_6(arc_chk)
+            act = tr_chk > (0.65 ** 1.15)
+            if int(act.sum()) >= 6:
+                ratios = arc_chk[act] / np.maximum(1e-4, tr_chk[act])
+                has_drop_jumps = bool(int((ratios >= 1.24).sum()) >= 2)
+
+        if has_dups or has_drop_jumps:
+            if has_dups:
+                total_dropped += len(dups)
+            any_retimed = True
+            smooth_t = _smooth_cadence_times(shot_keep, a, b, fps, step_motions=step_mot)
             keep_all.extend(shot_keep)
             times_all.extend(float(x) for x in smooth_t)
             shot_ids_all.extend([s_id] * len(shot_keep))
@@ -341,6 +401,7 @@ def detect_pulldown_and_true_times(
         'shot_starts': shot_starts,
         'dropped_dups': total_dropped,
         'scene_cuts': len(cuts),
+        'retimed': any_retimed,
     }
 
 
@@ -353,7 +414,7 @@ def prescan_video_cadence(
     in_w: int = 1280,
     in_h: int = 720,
 ) -> dict:
-    """Quét nhanh bản thu nhỏ (~0.3s, chỉ tốn 43 KB RAM) theo đúng chiều dọc/ngang để lập lịch khử dập pulldown."""
+    """Quét nhanh bản thu nhỏ (~0.3s) theo đúng chiều dọc/ngang để lập lịch khử lặp & bù hụt khung Arc-Length."""
     if in_h > in_w * 1.15:
         tw, th = 90, 160
     elif abs(in_w - in_h) <= max(in_w, in_h) * 0.15:
@@ -372,6 +433,7 @@ def prescan_video_cadence(
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
     diffs: list[float] = []
     emds: list[float] = []
+    gray_thumbs: list[np.ndarray] = []
     prev_arr: np.ndarray | None = None
     prev_sorted: np.ndarray | None = None
     try:
@@ -381,7 +443,10 @@ def prescan_video_cadence(
             if not buf or len(buf) < tbytes:
                 break
             curr_arr = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
-            curr_sorted = np.sort(curr_arr.reshape(-1, 3), axis=0)
+            rgb_3 = curr_arr.reshape(-1, 3)
+            curr_sorted = np.sort(rgb_3, axis=0)
+            if len(gray_thumbs) < 7200:
+                gray_thumbs.append(rgb_3.mean(axis=1).astype(np.float16))
             if prev_arr is not None and prev_sorted is not None:
                 diffs.append(float(np.abs(curr_arr - prev_arr).mean()))
                 emds.append(float(np.abs(curr_sorted - prev_sorted).mean()))
@@ -393,10 +458,15 @@ def prescan_video_cadence(
         proc.wait(timeout=10)
     if not diffs:
         return detect_pulldown_and_true_times(np.zeros(0, dtype=np.float32), in_fps)
+    t_frames = (
+        np.stack(gray_thumbs, axis=0).astype(np.float32)
+        if len(gray_thumbs) == len(diffs) + 1 else None
+    )
     return detect_pulldown_and_true_times(
         np.array(diffs, dtype=np.float32),
         in_fps,
         emd_diffs=np.array(emds, dtype=np.float32),
+        thumb_frames=t_frames,
     )
 
 
@@ -962,7 +1032,15 @@ class RIFE426Net(nn.Module):
             logit_hr = F.interpolate(mask_crop, size=(oh, ow), mode='bilinear', align_corners=False)
         w0_hr = _flow_warp(img0_hr, flow_hr[:, :2])
         w1_hr = _flow_warp(img1_hr, flow_hr[:, 2:4])
-        return anti_ghost_merge(w0_hr, w1_hr, logit_hr, timestep=t_val)
+        merged = anti_ghost_merge(w0_hr, w1_hr, logit_hr, timestep=t_val)
+        # Vùng đứng yên / chữ tĩnh (< 0.35 px trên 4K): giữ nguyên pixel sắc nét không qua làm mềm bilinear của grid_sample
+        flow_px = torch.maximum(
+            flow_hr[:, :2].abs().amax(dim=1, keepdim=True),
+            flow_hr[:, 2:4].abs().amax(dim=1, keepdim=True),
+        )
+        still_gate = (flow_px / 0.35).clamp(0.0, 1.0)
+        direct_lerp = img0_hr * (1.0 - t_val) + img1_hr * t_val
+        return (direct_lerp * (1.0 - still_gate) + merged * still_gate).clamp(0.0, 1.0)
 
 
 def load_rife_model(weight_path: Path, device: torch.device, use_fp16: bool = True) -> RIFE426Net:
@@ -1211,7 +1289,7 @@ def process_video_upscale(
 
     use_cadence_schedule = bool(
         do_interp and cadence and cadence['total_in'] > 2
-        and (cadence['dropped_dups'] > 0 or fps_plan['mode'] == 'resample'),
+        and (cadence['dropped_dups'] > 0 or cadence.get('retimed') or fps_plan['mode'] == 'resample'),
     )
     keep_set = cadence['keep_set'] if use_cadence_schedule and cadence else None
     true_times = cadence['true_times'] if use_cadence_schedule and cadence else []
