@@ -71,6 +71,51 @@ class TestUpscaleGeometryAndSchedule(unittest.TestCase):
         # 1080p -> 4K is 2.0x -> 2xNomosUni
         self.assertEqual(uw.choose_sr_weights(1920, 1080, 3840, 2160)[0], '2xNomosUni_compact_multijpg.pth')
 
+    def test_detect_pulldown_removes_24_in_30_duplicates_and_keeps_intentional_holds(self):
+        import numpy as np
+        # Simulate 50 frames of 24fps-in-30fps pulldown (every 5th diff < 0.1), a scene cut at 24, then more pulldown
+        diffs = np.full(49, 1.4, dtype=np.float32)
+        for k in range(1, 50, 5):
+            if k - 1 < len(diffs):
+                diffs[k - 1] = 0.05
+        diffs[24] = 48.0  # hard scene cut between frame 24 and 25
+
+        plan = uw.detect_pulldown_and_true_times(diffs, in_fps=30.0)
+        self.assertGreaterEqual(plan['dropped_dups'], 8)
+        self.assertEqual(plan['scene_cuts'], 1)
+        # Inside shot 0, true_times intervals should be uniform ~1/24s (~0.0417s), no 0ms freezes
+        shot0_times = [t for t, s in zip(plan['true_times'], plan['shot_ids'], strict=False) if s == 0]
+        dt0 = np.diff(shot0_times)
+        self.assertTrue(all(0.034 <= d <= 0.050 for d in dt0), f'Irregular intervals: {dt0}')
+
+        # Clean native 30fps without duplicates -> 0 dropped frames
+        clean_diffs = np.full(40, 1.5, dtype=np.float32)
+        clean_plan = uw.detect_pulldown_and_true_times(clean_diffs, in_fps=30.0)
+        self.assertEqual(clean_plan['dropped_dups'], 0)
+        self.assertEqual(len(clean_plan['keep_indices']), 41)
+
+        # Intentional 6-frame static pause -> NOT dropped as isolated pulldown
+        pause_diffs = np.full(40, 1.5, dtype=np.float32)
+        pause_diffs[10:16] = 0.02
+        pause_plan = uw.detect_pulldown_and_true_times(pause_diffs, in_fps=30.0)
+        self.assertEqual(pause_plan['dropped_dups'], 0)
+
+    def test_anti_ghost_merge_prevents_double_lip_ghosting_on_disocclusion(self):
+        # Disoccluded teeth (w0=0.85) vs closed lip (w1=0.20) with uncertain mask_logit=0.0
+        w0 = torch.full((1, 3, 16, 16), 0.85)
+        w1 = torch.full((1, 3, 16, 16), 0.20)
+        logit = torch.zeros((1, 1, 16, 16))
+        merged = uw.anti_ghost_merge(w0, w1, logit, timestep=0.5)
+        # Must NOT sit at blurry 50/50 average (0.525); must snap cleanly toward a solid surface
+        val = merged.mean().item()
+        self.assertGreater(abs(val - 0.525), 0.22)
+
+        # Coherent motion (|w0 - w1| = 0.03) -> smooth 50/50 blend preserved
+        c0 = torch.full((1, 3, 16, 16), 0.50)
+        c1 = torch.full((1, 3, 16, 16), 0.53)
+        merged_coherent = uw.anti_ghost_merge(c0, c1, logit, timestep=0.5)
+        self.assertAlmostEqual(merged_coherent.mean().item(), 0.515, delta=0.01)
+
 
 class TestUpscaleNeuralAndFidelity(unittest.TestCase):
     def test_srvgg_tiled_matches_full_inference_and_fidelity_blend_locks_structure(self):

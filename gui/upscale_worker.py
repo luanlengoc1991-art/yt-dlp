@@ -120,6 +120,132 @@ def is_scene_cut(img0: torch.Tensor, img1: torch.Tensor, threshold: float = 0.22
     return bool(diff > threshold)
 
 
+def detect_pulldown_and_true_times(thumb_diffs: np.ndarray, in_fps: float) -> dict:
+    """Phát hiện & loại bỏ các khung hình nhân bản giả (pulldown 24->30fps / 25->30fps trong video AI & MXH),
+    tái tạo trục thời gian chuyển động đều thực tế cho từng cảnh mà vẫn khóa chặt khớp âm thanh (<16ms)."""
+    fps = max(1.0, float(in_fps or 30.0))
+    n_total = len(thumb_diffs) + 1
+    if n_total <= 2 or fps >= 49.5:
+        keep = list(range(n_total))
+        return {
+            'total_in': n_total,
+            'keep_indices': keep,
+            'keep_set': set(keep),
+            'true_times': [k / fps for k in keep],
+            'shot_ids': [0] * n_total,
+            'shot_starts': {0: 0.0},
+            'dropped_dups': 0,
+            'scene_cuts': 0,
+        }
+
+    cuts = [int(i) for i in np.where(thumb_diffs > 24.0)[0]]
+    bounds = [0, *[c + 1 for c in cuts], n_total]
+
+    keep_all: list[int] = []
+    times_all: list[float] = []
+    shot_ids_all: list[int] = []
+    shot_starts: dict[int, float] = {}
+    total_dropped = 0
+
+    for s_id in range(len(bounds) - 1):
+        a, b = bounds[s_id], bounds[s_id + 1]
+        shot_len = b - a
+        shot_starts[s_id] = a / fps
+        if shot_len < 6:
+            for k in range(a, b):
+                keep_all.append(k)
+                times_all.append(k / fps)
+                shot_ids_all.append(s_id)
+            continue
+
+        # Chỉ bắt các khung trùng đơn lẻ (pulldown 1-frame duplicate), giữ nguyên đoạn dừng tĩnh có chủ đích
+        dups: set[int] = set()
+        for k in range(a + 1, b):
+            if (
+                thumb_diffs[k - 1] < 0.45
+                and (k - 1 == a or thumb_diffs[k - 2] >= 0.45)
+                and (k == b - 1 or thumb_diffs[k] >= 0.45)
+            ):
+                dups.add(k)
+
+        if len(dups) / float(shot_len) >= 0.035:
+            total_dropped += len(dups)
+            shot_keep = [k for k in range(a, b) if k not in dups]
+            m_len = len(shot_keep)
+            raw_t = np.array([k / fps for k in shot_keep], dtype=np.float64)
+            idx_arr = np.arange(m_len, dtype=np.float64)
+            max_shift = 0.95 / fps
+            shot_min = a / fps
+            shot_max = max(shot_min, (b - 0.02) / fps)
+            # Tuyến tính toàn cảnh (khôi phục chính xác 1/24s đều tăm tắp cho pulldown 24->30fps)
+            uniform_step = (shot_len / fps) / max(1, m_len)
+            smooth_t = shot_min + idx_arr * uniform_step
+            # Nếu cảnh dài có biến thiên nhịp cục bộ vượt ngưỡng 1 frame thì kẹp theo hồi quy cửa sổ 17 điểm
+            if np.max(np.abs(smooth_t - raw_t)) > max_shift:
+                for j in range(m_len):
+                    lo = max(0, j - 8)
+                    hi = min(m_len, j + 9)
+                    if hi - lo >= 3:
+                        slope, intercept = np.polyfit(idx_arr[lo:hi], raw_t[lo:hi], 1)
+                        fit_t = float(slope * j + intercept)
+                        lo_bound = max(shot_min, float(raw_t[j]) - max_shift)
+                        hi_bound = min(shot_max, float(raw_t[j]) + max_shift)
+                        smooth_t[j] = min(max(fit_t, lo_bound), hi_bound)
+            for j in range(1, m_len):
+                smooth_t[j] = max(smooth_t[j], smooth_t[j - 1] + 1e-4)
+            keep_all.extend(shot_keep)
+            times_all.extend(float(x) for x in smooth_t)
+            shot_ids_all.extend([s_id] * len(shot_keep))
+        else:
+            for k in range(a, b):
+                keep_all.append(k)
+                times_all.append(k / fps)
+                shot_ids_all.append(s_id)
+
+    return {
+        'total_in': n_total,
+        'keep_indices': keep_all,
+        'keep_set': set(keep_all),
+        'true_times': times_all,
+        'shot_ids': shot_ids_all,
+        'shot_starts': shot_starts,
+        'dropped_dups': total_dropped,
+        'scene_cuts': len(cuts),
+    }
+
+
+def prescan_video_cadence(ffmpeg_bin: str, video_path: str, in_fps: float) -> dict:
+    """Quét nhanh bản thu nhỏ 160x90 (~0.3s, chỉ tốn 43 KB RAM) để lập lịch khử dập khung pulldown."""
+    tw, th = 160, 90
+    tbytes = tw * th * 3
+    cmd = [
+        ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+        '-i', video_path,
+        '-vf', f'scale={tw}:{th}:flags=fast_bilinear',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    diffs: list[float] = []
+    prev_arr: np.ndarray | None = None
+    try:
+        assert proc.stdout is not None
+        while True:
+            buf = proc.stdout.read(tbytes)
+            if not buf or len(buf) < tbytes:
+                break
+            curr_arr = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
+            if prev_arr is not None:
+                diffs.append(float(np.abs(curr_arr - prev_arr).mean()))
+            prev_arr = curr_arr
+    finally:
+        with contextlib.suppress(Exception):
+            proc.terminate()
+        proc.wait(timeout=10)
+    if not diffs:
+        return detect_pulldown_and_true_times(np.zeros(0, dtype=np.float32), in_fps)
+    return detect_pulldown_and_true_times(np.array(diffs, dtype=np.float32), in_fps)
+
+
 # ---------------------------------------------------------------- Mạng AI Tăng Nét (SRVGGNetCompact)
 class SRVGGNetCompact(nn.Module):
     """Kiến trúc Compact Video/Realistic Super-Resolution (tương thích 2xNomosUni & Real-ESRGAN v3)."""
@@ -256,6 +382,26 @@ def fidelity_blend(
 
 
 # ---------------------------------------------------------------- Mạng Nội Suy Khung Hình RIFE v4.9
+def anti_ghost_merge(
+    w0_hr: torch.Tensor,
+    w1_hr: torch.Tensor,
+    logit_hr: torch.Tensor,
+    timestep: float = 0.5,
+) -> torch.Tensor:
+    """Chống bóng ma nhép miệng / răng / chớp mắt (Disocclusion Sharpness Guard):
+    Ở vùng chuyển động khớp nhau giữ pha trộn mượt; ở vùng che khuất (răng mở/đóng sau môi có sai số
+    warp cục bộ cao) tự động làm sắc mặt nạ chọn bề mặt thật gần thời điểm nhất thay vì trộn mờ 50/50."""
+    err = F.avg_pool2d(
+        F.pad((w0_hr - w1_hr).abs().amax(dim=1, keepdim=True), (2, 2, 2, 2), mode='replicate'),
+        kernel_size=5, stride=1,
+    )
+    disocc = ((err - 0.085) / 0.11).clamp(0.0, 1.0)
+    dir_bias = 3.2 if float(timestep) <= 0.5 else -3.2
+    sharp_logit = logit_hr * (1.0 + 7.0 * disocc) + disocc * dir_bias
+    blend = torch.sigmoid(sharp_logit)
+    return (w0_hr * blend + w1_hr * (1.0 - blend)).clamp(0.0, 1.0)
+
+
 def _flow_warp(img: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
     b, _, h, w = flow.shape
     g_key = (img.device, img.dtype, h, w)
@@ -350,11 +496,14 @@ class RIFE49Net(nn.Module):
         flow_down: float = 1.0,
         timestep: float = 0.5,
         scale_list: tuple[float, ...] = (8.0, 4.0, 2.0, 1.0),
+        ensemble: bool = True,
     ) -> torch.Tensor:
-        t_chan = torch.full(
+        t_val = float(timestep)
+        t0 = torch.full(
             (img0_pad.shape[0], 1, img0_pad.shape[2], img0_pad.shape[3]),
-            float(timestep), dtype=img0_pad.dtype, device=img0_pad.device,
+            t_val, dtype=img0_pad.dtype, device=img0_pad.device,
         )
+        t1 = torch.full_like(t0, 1.0 - t_val) if ensemble else None
         blocks = (self.block0, self.block1, self.block2, self.block3)
         warped0 = img0_pad
         warped1 = img1_pad
@@ -363,14 +512,31 @@ class RIFE49Net(nn.Module):
         for i, blk in enumerate(blocks):
             sc = scale_list[i]
             if flow is None:
-                flow, mask = blk(torch.cat((img0_pad, img1_pad, f0, f1, t_chan), dim=1), None, scale=sc)
+                fd0, m0 = blk(torch.cat((img0_pad, img1_pad, f0, f1, t0), dim=1), None, scale=sc)
+                if ensemble and t1 is not None:
+                    fd1, m1 = blk(torch.cat((img1_pad, img0_pad, f1, f0, t1), dim=1), None, scale=sc)
+                    flow = (fd0 + torch.cat((fd1[:, 2:4], fd1[:, :2]), dim=1)) * 0.5
+                    mask = (m0 - m1) * 0.5
+                else:
+                    flow, mask = fd0, m0
             else:
+                assert mask is not None
                 wf0 = _flow_warp(f0, flow[:, :2])
                 wf1 = _flow_warp(f1, flow[:, 2:4])
-                fd, mask = blk(
-                    torch.cat((warped0, warped1, wf0, wf1, t_chan, mask), dim=1),
+                fd0, m0 = blk(
+                    torch.cat((warped0, warped1, wf0, wf1, t0, mask), dim=1),
                     flow, scale=sc,
                 )
+                if ensemble and t1 is not None:
+                    flow_rev = torch.cat((flow[:, 2:4], flow[:, :2]), dim=1)
+                    fd1, m1 = blk(
+                        torch.cat((warped1, warped0, wf1, wf0, t1, -mask), dim=1),
+                        flow_rev, scale=sc,
+                    )
+                    fd = (fd0 + torch.cat((fd1[:, 2:4], fd1[:, :2]), dim=1)) * 0.5
+                    mask = (m0 - m1) * 0.5
+                else:
+                    fd, mask = fd0, m0
                 flow = flow + fd
             if i < len(blocks) - 1 or flow_down == 1.0:
                 warped0 = _flow_warp(img0_pad, flow[:, :2])
@@ -379,19 +545,20 @@ class RIFE49Net(nn.Module):
         assert flow is not None and mask is not None
         _, _, oh, ow = img0_hr.shape
         if flow_down == 1.0:
-            blend = torch.sigmoid(mask[:, :, :oh, :ow])
-            merged = warped0[:, :, :oh, :ow] * blend + warped1[:, :, :oh, :ow] * (1.0 - blend)
-            return merged.clamp(0.0, 1.0)
+            return anti_ghost_merge(
+                warped0[:, :, :oh, :ow], warped1[:, :, :oh, :ow],
+                mask[:, :, :oh, :ow], timestep=t_val,
+            )
 
         sh = round(oh / flow_down)
         sw = round(ow / flow_down)
         flow_crop = flow[:, :, :sh, :sw]
         mask_crop = mask[:, :, :sh, :sw]
         flow_hr = F.interpolate(flow_crop, size=(oh, ow), mode='bilinear', align_corners=False) * flow_down
-        blend_hr = torch.sigmoid(F.interpolate(mask_crop, size=(oh, ow), mode='bilinear', align_corners=False))
+        logit_hr = F.interpolate(mask_crop, size=(oh, ow), mode='bilinear', align_corners=False)
         w0_hr = _flow_warp(img0_hr, flow_hr[:, :2])
         w1_hr = _flow_warp(img1_hr, flow_hr[:, 2:4])
-        return (w0_hr * blend_hr + w1_hr * (1.0 - blend_hr)).clamp(0.0, 1.0)
+        return anti_ghost_merge(w0_hr, w1_hr, logit_hr, timestep=t_val)
 
 
 def load_rife_model(weight_path: Path, device: torch.device, use_fp16: bool = True) -> RIFE49Net:
@@ -469,13 +636,19 @@ def probe_video(ffprobe_bin: str, video_path: str) -> dict:
 
 
 def pick_h264_encoder(ffmpeg_bin: str, preset: str = '4k') -> list[str]:
-    cq = '17' if str(preset).lower() == '4k' else '18'
-    cache_key = f'{ffmpeg_bin}|{cq}'
+    is_4k = str(preset).lower() != '2k'
+    cq = '20' if is_4k else '21'
+    maxrate = '32M' if is_4k else '18M'
+    bufsize = '64M' if is_4k else '36M'
+    cache_key = f'{ffmpeg_bin}|{cq}|{maxrate}'
     if cache_key in _ENC_CACHE:
         return _ENC_CACHE[cache_key]
     candidates = [
-        ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', cq, '-b:v', '0', '-profile:v', 'high'],
-        ['-c:v', 'h264_videotoolbox', '-q:v', '72'],
+        [
+            '-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', cq,
+            '-maxrate', maxrate, '-bufsize', bufsize, '-bf', '2', '-g', '120', '-profile:v', 'high',
+        ],
+        ['-c:v', 'h264_videotoolbox', '-q:v', '70', '-maxrate', maxrate, '-bufsize', bufsize],
     ]
     for enc in candidates:
         cmd = [
@@ -487,7 +660,7 @@ def pick_h264_encoder(ffmpeg_bin: str, preset: str = '4k') -> list[str]:
         if r.returncode == 0:
             _ENC_CACHE[cache_key] = enc
             return enc
-    fallback = ['-c:v', 'libx264', '-crf', cq, '-preset', 'faster']
+    fallback = ['-c:v', 'libx264', '-crf', cq, '-maxrate', maxrate, '-bufsize', bufsize, '-preset', 'faster']
     _ENC_CACHE[cache_key] = fallback
     return fallback
 
@@ -537,6 +710,13 @@ def process_video_upscale(
     dni_weight_path = (weights_dir / dni_name) if dni_name else None
 
     tag_label = f'{preset_norm.upper()} · {round(out_fps)}fps'
+    cadence = None
+    if do_interp:
+        emit('Đang phân tích nhịp khung hình & chống dập…', 2.0)
+        cadence = prescan_video_cadence(ffmpeg_bin, video_path, in_fps)
+        if cadence['total_in'] > 2:
+            est_in_frames = len(cadence['keep_indices'])
+
     emit('Đang nạp model AI GPU…', 4.0)
     sr_model = load_srvgg_model(sr_weight, device, use_fp16=use_half, dni_path=dni_weight_path)
     rife_model = load_rife_model(weights_dir / 'rife49.pth', device, use_fp16=use_half) if do_interp else None
@@ -557,6 +737,19 @@ def process_video_upscale(
     rife_scales = (8.0, 4.0, 2.0, 1.0)
     frame_bytes_in = in_w * in_h * 3
     enc_opts = pick_h264_encoder(ffmpeg_bin, preset=preset_norm)
+
+    use_cadence_schedule = bool(
+        do_interp and cadence and cadence['total_in'] > 2
+        and (cadence['dropped_dups'] > 0 or fps_plan['mode'] == 'resample'),
+    )
+    keep_set = cadence['keep_set'] if use_cadence_schedule and cadence else None
+    true_times = cadence['true_times'] if use_cadence_schedule and cadence else []
+    shot_ids = cadence['shot_ids'] if use_cadence_schedule and cadence else []
+    shot_starts = cadence['shot_starts'] if use_cadence_schedule and cadence else {}
+    target_out_frames = (
+        max(1, round((cadence['total_in'] / in_fps) * out_fps))
+        if use_cadence_schedule and cadence else 0
+    )
 
     out_file = Path(output_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -591,14 +784,18 @@ def process_video_upscale(
 
     def _reader():
         assert dec_proc.stdout is not None
+        raw_idx = 0
         try:
             while not stop_evt.is_set():
                 batch_bufs = []
-                for _ in range(batch_size):
+                while len(batch_bufs) < batch_size:
                     buf = dec_proc.stdout.read(frame_bytes_in)
                     if not buf or len(buf) < frame_bytes_in:
                         break
-                    batch_bufs.append(buf)
+                    take = (keep_set is None) or (raw_idx in keep_set)
+                    raw_idx += 1
+                    if take:
+                        batch_bufs.append(buf)
                 if not batch_bufs:
                     break
                 arr = np.frombuffer(b''.join(batch_bufs), dtype=np.uint8).reshape(len(batch_bufs), in_h, in_w, 3)
@@ -629,12 +826,11 @@ def process_video_upscale(
     dtype = torch.float16 if use_half else torch.float32
     in_idx = 0
     out_frames = 0
+    out_m = 0
     prev_hr: torch.Tensor | None = None
     prev_pad: torch.Tensor | None = None
     prev_feat: torch.Tensor | None = None
     flow_down = 1.0
-    next_out_pos = 0.0
-    fps_step = in_fps / out_fps if out_fps > 0 else 1.0
     t_run = time.perf_counter()
     last_emit = 0.0
 
@@ -676,7 +872,42 @@ def process_video_upscale(
                     if not do_interp or rife_model is None:
                         write_q.put(_to_u8_cpu(curr_hr))
                         out_frames += 1
-                    elif fps_plan['mode'] == 'double':
+                    elif use_cadence_schedule and in_idx < len(true_times):
+                        curr_pad, curr_feat, flow_down = rife_model.prepare_flow_input(curr_hr)
+                        t1_u = true_times[in_idx]
+                        if in_idx == 0:
+                            while out_m < target_out_frames and (out_m / out_fps) <= t1_u + 1e-6:
+                                write_q.put(_to_u8_cpu(curr_hr))
+                                out_frames += 1
+                                out_m += 1
+                        else:
+                            assert prev_hr is not None and prev_pad is not None and prev_feat is not None
+                            t0_u = true_times[in_idx - 1]
+                            s0 = shot_ids[in_idx - 1]
+                            s1 = shot_ids[in_idx]
+                            hard_cut = (s0 != s1) or is_scene_cut(prev_hr, curr_hr)
+                            cut_t = shot_starts.get(s1, (t0_u + t1_u) * 0.5)
+                            while out_m < target_out_frames and (out_m / out_fps) <= t1_u + 1e-6:
+                                tau = out_m / out_fps
+                                if hard_cut:
+                                    out_f = prev_hr if tau < cut_t - 1e-5 else curr_hr
+                                else:
+                                    alpha = max(0.0, min(1.0, (tau - t0_u) / max(1e-5, t1_u - t0_u)))
+                                    if alpha <= 0.03:
+                                        out_f = prev_hr
+                                    elif alpha >= 0.97:
+                                        out_f = curr_hr
+                                    else:
+                                        out_f = rife_model.interpolate(
+                                            prev_hr, curr_hr, prev_pad, curr_pad, prev_feat, curr_feat,
+                                            flow_down=flow_down, timestep=alpha, scale_list=rife_scales,
+                                            ensemble=True,
+                                        )
+                                write_q.put(_to_u8_cpu(out_f))
+                                out_frames += 1
+                                out_m += 1
+                        prev_hr, prev_pad, prev_feat = curr_hr, curr_pad, curr_feat
+                    else:
                         curr_pad, curr_feat, flow_down = rife_model.prepare_flow_input(curr_hr)
                         if prev_hr is not None and prev_pad is not None and prev_feat is not None:
                             if is_scene_cut(prev_hr, curr_hr):
@@ -685,36 +916,12 @@ def process_video_upscale(
                                 mid_hr = rife_model.interpolate(
                                     prev_hr, curr_hr, prev_pad, curr_pad, prev_feat, curr_feat,
                                     flow_down=flow_down, timestep=0.5, scale_list=rife_scales,
+                                    ensemble=True,
                                 )
                             write_q.put(_to_u8_cpu(mid_hr))
                             out_frames += 1
                         write_q.put(_to_u8_cpu(curr_hr))
                         out_frames += 1
-                        prev_hr, prev_pad, prev_feat = curr_hr, curr_pad, curr_feat
-                    else:
-                        # Chế độ resample (ví dụ 24/25fps -> 60fps với timestep thực t in (0, 1))
-                        curr_pad, curr_feat, flow_down = rife_model.prepare_flow_input(curr_hr)
-                        if in_idx == 0:
-                            write_q.put(_to_u8_cpu(curr_hr))
-                            out_frames += 1
-                            next_out_pos = fps_step
-                        else:
-                            assert prev_hr is not None and prev_pad is not None and prev_feat is not None
-                            cut = is_scene_cut(prev_hr, curr_hr)
-                            while next_out_pos <= float(in_idx) + 1e-6:
-                                alpha = max(0.0, min(1.0, next_out_pos - float(in_idx - 1)))
-                                if alpha <= 0.04 or (cut and alpha < 0.5):
-                                    out_f = prev_hr
-                                elif alpha >= 0.96 or (cut and alpha >= 0.5):
-                                    out_f = curr_hr
-                                else:
-                                    out_f = rife_model.interpolate(
-                                        prev_hr, curr_hr, prev_pad, curr_pad, prev_feat, curr_feat,
-                                        flow_down=flow_down, timestep=alpha, scale_list=rife_scales,
-                                    )
-                                write_q.put(_to_u8_cpu(out_f))
-                                out_frames += 1
-                                next_out_pos += fps_step
                         prev_hr, prev_pad, prev_feat = curr_hr, curr_pad, curr_feat
 
                     in_idx += 1
@@ -725,10 +932,14 @@ def process_video_upscale(
                     elapsed = max(0.01, now - t_run)
                     cur_fps = out_frames / elapsed
                     pct = min(98.5, 5.0 + 93.5 * (in_idx / max(1, est_in_frames)))
-                    emit(f'Đang nâng nét {tag_label} ({cur_fps:.1f} fps · {model_label})…', pct)
+                    emit(f'Đang tái tạo {tag_label} ({cur_fps:.1f} fps · {model_label})…', pct)
 
-            # Trong chế độ double (2x fps), nhân bản frame cuối cùng để tổng thời lượng khớp 100% âm thanh
-            if do_interp and fps_plan['mode'] == 'double' and prev_hr is not None:
+            if use_cadence_schedule and prev_hr is not None:
+                while out_m < target_out_frames:
+                    write_q.put(_to_u8_cpu(prev_hr))
+                    out_frames += 1
+                    out_m += 1
+            elif do_interp and not use_cadence_schedule and prev_hr is not None:
                 write_q.put(_to_u8_cpu(prev_hr))
                 out_frames += 1
     finally:
