@@ -315,6 +315,75 @@ class TestStudioInpaintIntegration(unittest.TestCase):
             self.assertEqual(meta['width'], 320)
             self.assertEqual(meta['height'], 240)
 
+    def test_sanitize_video_stem_and_zalo_short_filenames(self):
+        import unicodedata
+        import manager as studio_manager
+
+        fb_raw = (
+            '1K views · 13 reactions ｜ QUẬN NHẤT MỚI – NƠI NHỊP ĐẬP PHỒN HOA '
+            'CHẠM SÓNG ĐẠI DƯƠNG 🌊✨ Nếu mỗi đô thị đều có một trái tim không ngủ '
+            '#VinhTien #QuanNhatMoi'
+        )
+        clean = studio_manager.sanitize_video_stem(fb_raw, max_chars=48)
+        self.assertLessEqual(len(clean), 48)
+        self.assertEqual(unicodedata.normalize('NFC', clean), clean)
+        self.assertFalse(clean.lower().startswith('1k'))
+        self.assertNotIn('reactions', clean.lower())
+        self.assertNotIn('🌊', clean)
+        self.assertNotIn('✨', clean)
+        self.assertNotIn('｜', clean)
+        self.assertNotIn('#', clean)
+        self.assertTrue(all(ord(c) <= 0xFFFF for c in clean))
+        self.assertIsNone(studio_manager.INVALID_NAME.search(clean))
+        self.assertTrue(clean.startswith('QUẬN NHẤT MỚI'))
+        # Must truncate on word boundary, never half-word like 'ĐẠI D' or 'một tr'
+        self.assertIn(clean.split()[-1], ('PHỒN', 'HOA', 'CHẠM', 'SÓNG', 'ĐẠI', 'DƯƠNG'))
+
+        # Vietnamese engagement & multiple counters + NFD normalization
+        vn_nfd = unicodedata.normalize(
+            'NFD',
+            '15,2K lượt xem · 149 cảm xúc · 32 bình luận | 🎬 BẠN ĐANG ĐIỀU KHIỂN AI, HAY CHẠY THEO AI？',
+        )
+        clean_vn = studio_manager.sanitize_video_stem(vn_nfd, max_chars=48)
+        self.assertTrue(clean_vn.startswith('BẠN ĐANG ĐIỀU KHIỂN AI'))
+        self.assertEqual(unicodedata.normalize('NFC', clean_vn), clean_vn)
+        self.assertLessEqual(len(clean_vn), 48)
+
+        # Long Facebook downloaded file passed into upscale / inpaint must produce short Zalo-safe output path (<= 70 chars)
+        with tempfile.TemporaryDirectory() as tmp:
+            long_src = Path(tmp) / (
+                '1K views · 13 reactions ｜ QUẬN NHẤT MỚI – NƠI NHỊP ĐẬP PHỒN HOA '
+                'CHẠM SÓNG ĐẠI DƯƠNG 🌊✨ Nếu mỗi đô thị đều có một tr [1607020458126912].mp4'
+            )
+            long_src.write_bytes(b'00')
+            up_out = studio_inpaint.build_upscale_output_path(long_src, '2k', fps_tag='60fps')
+            clean_out = studio_inpaint.build_output_path(long_src)
+            self.assertLessEqual(len(up_out.name), 70)
+            self.assertLessEqual(len(clean_out.name), 70)
+            self.assertNotIn('🌊', up_out.name)
+            self.assertNotIn('1K views', up_out.name)
+            self.assertTrue(up_out.name.endswith(' [2K 60fps].mp4'))
+            self.assertTrue(clean_out.name.endswith(' [clean].mp4'))
+
+            # Post-download job filename normalizer renames downloaded long files to crisp Zalo-safe names
+            dl_file = Path(tmp) / '1K views · 13 reactions ｜ QUẬN NHẤT MỚI 🌊✨ [1607020458126912].mp4'
+            dl_file.write_bytes(b'video-bytes')
+            job = {
+                'id': 'job1',
+                'title': fb_raw,
+                'filepath': str(dl_file),
+                '_files': {'1607020458126912': str(dl_file)},
+                '_titles': {'1607020458126912': fb_raw},
+            }
+            studio_server.normalize_downloaded_job_files(job)
+            new_fp = Path(job['filepath'])
+            self.assertTrue(new_fp.is_file())
+            self.assertFalse(dl_file.exists())
+            self.assertLessEqual(len(new_fp.name), 56)
+            self.assertNotIn('🌊', new_fp.name)
+            self.assertNotIn('1K views', new_fp.name)
+            self.assertTrue(new_fp.name.startswith('QUẬN NHẤT MỚI'))
+
 
 if __name__ == '__main__':
     unittest.main()

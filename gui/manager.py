@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 if sys.platform == 'win32':
@@ -214,8 +215,90 @@ def send_to_recycle_bin(paths):
     return False
 
 
-# ---------------------------------------------------------------- Đổi tên
+# ---------------------------------------------------------------- Đổi tên & Chuẩn hoá tên file ngắn gọn (chuẩn Zalo / Windows / macOS)
 INVALID_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_SOCIAL_METRIC_PREFIX = re.compile(
+    r'^\s*(?:[\d.,]+\s*[KMBTkmbt]?\s*'
+    r'(?:views?|lượt\s*xem|reactions?|cảm\s*xúc|likes?|lượt\s*thích|'
+    r'comments?|bình\s*luận|shares?|lượt\s*chia\s*sẻ|plays?)\s*'
+    r'(?:[·•|｜\-–—/:：,]+\s*)?)+',
+    re.IGNORECASE,
+)
+_TRAILING_ID_TAG = re.compile(r'(?:\s*\[[A-Za-z0-9_-]{5,32}\])+\s*$')
+_HASHTAG_TOKEN = re.compile(r'(?:^|\s)#[\w\d_]+', re.UNICODE)
+_MULTI_DASH = re.compile(r'(?:\s*-\s*){2,}')
+
+
+def needs_stem_cleanup(stem: str, max_chars: int = 52) -> bool:
+    """Kiểm tra tên file có quá dài, chứa emoji 4-byte, ký tự fullwidth, hoặc tiền tố view/reaction MXH hay không."""
+    s = str(stem or '').strip()
+    if not s or len(s) > max_chars:
+        return True
+    if unicodedata.normalize('NFC', s) != s:
+        return True
+    if INVALID_NAME.search(s) or _SOCIAL_METRIC_PREFIX.match(s):
+        return True
+    for ch in s:
+        cp = ord(ch)
+        if cp > 0xFFFF or (0xFF00 <= cp <= 0xFFEF):
+            return True
+        cat = unicodedata.category(ch)
+        if cat.startswith(('So', 'Cs', 'Cf', 'Cc')):
+            return True
+    return False
+
+
+def sanitize_video_stem(raw_title: str, max_chars: int = 48, fallback: str = 'Video') -> str:
+    """Làm sạch tiêu đề MXH thành tên file ngắn gọn, chuẩn NFC, không emoji/fullwidth, không cắt cụt giữa từ:
+    đảm bảo gửi/tải qua Zalo, Messenger, Windows Explorer, iPhone, Android không bao giờ lỗi đường dẫn."""
+    text = unicodedata.normalize('NFKC', str(raw_title or ''))
+    text = unicodedata.normalize('NFC', text)
+    text = text.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').strip()
+    text = _TRAILING_ID_TAG.sub('', text).strip()
+
+    for _ in range(3):
+        nxt = _SOCIAL_METRIC_PREFIX.sub('', text).lstrip(' ·•|｜-–—/:：,!?.')
+        if nxt == text:
+            break
+        text = nxt
+
+    no_tags = _HASHTAG_TOKEN.sub(' ', text).strip()
+    if any(ch.isalnum() for ch in no_tags):
+        text = no_tags
+    else:
+        text = text.replace('#', ' ')
+
+    for sep in ('–', '—', '−', '|', '·', '•'):
+        text = text.replace(sep, ' - ')
+
+    out_chars: list[str] = []
+    for ch in text:
+        if ord(ch) > 0xFFFF:
+            out_chars.append(' ')
+            continue
+        cat = unicodedata.category(ch)
+        if cat.startswith('L') or cat == 'Nd' or ch in ' -_,.%()':
+            out_chars.append(ch)
+        else:
+            out_chars.append(' ')
+
+    cleaned = ''.join(out_chars)
+    cleaned = _MULTI_DASH.sub(' - ', cleaned)
+    cleaned = ' '.join(cleaned.split()).strip(' .-_,' )
+
+    limit = max(16, int(max_chars))
+    if len(cleaned) > limit:
+        window = cleaned[:limit + 1]
+        min_cut = max(12, limit // 2)
+        cut = max(window.rfind(' '), window.rfind('_'), window.rfind('-'))
+        if cut >= min_cut:
+            cleaned = window[:cut]
+        else:
+            cleaned = cleaned[:limit]
+        cleaned = cleaned.rstrip(' -_,.;:(')
+
+    cleaned = unicodedata.normalize('NFC', cleaned).strip(' .-_')
+    return cleaned or fallback
 
 
 def rename(file_path, new_name):

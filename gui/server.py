@@ -532,7 +532,7 @@ def build_opts(job, options):
         'no_warnings': True,
         'logger': QuietLogger(),
         'paths': {'home': folder},
-        'outtmpl': '%(title).180B [%(id)s].%(ext)s',
+        'outtmpl': '%(title).72B [%(id).16B].%(ext)s',
         'noplaylist': not options.get('playlist', True),
         'windowsfilenames': True,
         'progress_hooks': [lambda d: on_progress(job, d)],
@@ -544,7 +544,7 @@ def build_opts(job, options):
     }
     if options.get('playlist', True):
         # Video trong playlist được gom vào thư mục mang tên playlist, có số thứ tự
-        opts['outtmpl'] = '%(playlist_title&{}/|)s%(playlist_index&{:03d} - |)s%(title).160B [%(id)s].%(ext)s'
+        opts['outtmpl'] = '%(playlist_title&{:.48s}/|)s%(playlist_index&{:03d} - |)s%(title).64B [%(id).16B].%(ext)s'
         items = (options.get('playlist_items') or '').strip()
         if items:
             opts['playlist_items'] = items
@@ -565,12 +565,9 @@ def build_opts(job, options):
         if HAS_FFMPEG:
             opts['format'] = f'bv*{limit}+ba/b{limit}/bv*+ba/b'
             opts['merge_output_format'] = 'mp4/mkv'
-            if options.get('compat'):
-                # Ưu tiên H.264 + AAC để mở được trên mọi trình phát / điện thoại cũ
-                opts['format_sort'] = ['res', 'vcodec:h264', 'acodec:aac']
-            else:
-                # Hướng A (1 chạm tải nhẹ): ưu tiên luồng nén hiện đại H.265 / AV1 / VP9 giữ nguyên độ phân giải & FPS cao nhất
-                opts['format_sort'] = ['res', 'fps', 'vcodec:h265', 'vcodec:av01', 'vcodec:vp9.2', 'vcodec:vp9']
+            # Ưu tiên giữ độ phân giải & FPS cao nhất, kế đến H.264 + AAC để mở ngay 100% trên Zalo/Windows/iPhone;
+            # nếu nền tảng chỉ có AV1/VP9 cho 1080p/2K/4K, bước auto-slim ngay sau tải sẽ tự chuyển sang Smart H.264 AQ nhẹ.
+            opts['format_sort'] = ['res', 'fps', 'vcodec:h264', 'acodec:aac']
         else:
             opts['format'] = f'b{limit}/b'
 
@@ -628,8 +625,11 @@ def on_progress(job, d):
     elif d['status'] == 'finished':
         fn = d.get('filename')
         if fn and os.path.isfile(fn) and Path(fn).suffix.lower() in (manager.VIDEO_EXTS | manager.AUDIO_EXTS):
+            key = info.get('id') or fn
             with jobs_lock:
-                job.setdefault('_files', {}).setdefault(info.get('id') or fn, fn)
+                job.setdefault('_files', {}).setdefault(key, fn)
+                if info.get('title'):
+                    job.setdefault('_titles', {})[key] = info['title']
             if not job.get('filepath'):
                 fields['filepath'] = fn
         fields.update(status='processing', percent=100, speed=None, eta=None)
@@ -651,9 +651,12 @@ def on_postprocess(job, d):
         info = d.get('info_dict') or {}
         path = info.get('filepath')
         if path:
+            key = info.get('id') or path
             # Mỗi video giữ đường dẫn cuối cùng (sau khi ghép/chuyển đổi) để "Lưu về thiết bị"
             with jobs_lock:
-                job.setdefault('_files', {})[info.get('id') or path] = path
+                job.setdefault('_files', {})[key] = path
+                if info.get('title'):
+                    job.setdefault('_titles', {})[key] = info['title']
             update_job(job, filepath=path)
 
 
@@ -702,7 +705,6 @@ def run_job(job, options):
         not want_auto_up
         and HAS_FFMPEG
         and (options or {}).get('mode', 'video') != 'audio'
-        and not (options or {}).get('compat')
         and bool((options or {}).get('auto_slim', True))
     )
     dl_ok = False
@@ -714,6 +716,56 @@ def run_job(job, options):
         _run_auto_upscale_after_download(job, options, auto_up)
     elif dl_ok and want_auto_slim:
         _run_auto_slim_after_download(job)
+
+
+def normalize_downloaded_job_files(job):
+    """Đổi tên mọi file vừa tải xong thành tên ngắn gọn, không emoji/fullwidth, không thống kê view/reaction,
+    để gửi Zalo / Messenger / mở trên Windows & điện thoại không bao giờ lỗi đường dẫn."""
+    with jobs_lock:
+        file_map = dict(job.get('_files') or {})
+        title_map = dict(job.get('_titles') or {})
+        cur_fp = job.get('filepath')
+        job_title = job.get('title')
+    entries = list(file_map.items()) if file_map else ([(None, cur_fp)] if cur_fp else [])
+    if not entries:
+        return
+
+    single = len(entries) == 1
+    last_clean_title = None
+    for key, fp in entries:
+        if not fp or not os.path.isfile(fp):
+            continue
+        src = Path(fp)
+        ext = src.suffix.lower()
+        m_idx = re.match(r'^(\d{2,4}\s*-\s*)', src.stem)
+        idx_prefix = m_idx.group(1) if m_idx else ''
+        raw_title = (
+            title_map.get(key)
+            or (job.get('current_title') if single else None)
+            or (job_title if single and job_title and job_title != job.get('url') else None)
+            or src.stem[len(idx_prefix):]
+        )
+        clean_body = manager.sanitize_video_stem(raw_title, max_chars=48)
+        clean_stem = f'{idx_prefix}{clean_body}'
+        dst = src.with_name(f'{clean_stem}{ext}')
+        if dst.resolve() != src.resolve():
+            n = 2
+            while dst.exists() and dst.resolve() != src.resolve():
+                dst = src.with_name(f'{clean_stem} ({n}){ext}')
+                n += 1
+            with contextlib.suppress(OSError):
+                os.replace(src, dst)
+                src = dst
+        new_str = str(src)
+        with jobs_lock:
+            if key is not None and '_files' in job:
+                job['_files'][key] = new_str
+            if job.get('filepath') == fp or single:
+                job['filepath'] = new_str
+        last_clean_title = clean_body
+
+    if single and last_clean_title:
+        update_job(job, title=last_clean_title)
 
 
 def _run_job(job, options, defer_done=False):
@@ -728,6 +780,7 @@ def _run_job(job, options, defer_done=False):
         if code:
             update_job(job, status='error', error='Một số mục tải không thành công', speed=None, eta=None)
             return False
+        normalize_downloaded_job_files(job)
         if not defer_done:
             update_job(job, status='done', percent=100, speed=None, eta=None, stage=None)
         return True
@@ -1375,7 +1428,12 @@ class Handler(BaseHTTPRequestHandler):
         lib_root = Path(download_folder())
         up_dir = lib_root / 'Uploads'
         up_dir.mkdir(parents=True, exist_ok=True)
-        stem = Path(clean_name).stem
+        raw_stem = Path(clean_name).stem
+        stem = (
+            manager.sanitize_video_stem(raw_stem, max_chars=48)
+            if manager.needs_stem_cleanup(raw_stem, max_chars=52)
+            else raw_stem
+        )
         dst = up_dir / f'{stem}{ext}'
         idx = 2
         while dst.exists():

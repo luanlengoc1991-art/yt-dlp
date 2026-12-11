@@ -983,7 +983,7 @@ def process_video_propainter(
     if meta['has_audio']:
         audio_args = [
             '-map', '0:v:0', '-map', '1:a:0?',
-            '-c:a', 'aac' if is_trimmed else 'copy',
+            '-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '160k', '-ar', '48000',
             '-shortest',
         ]
     out_tmp = str(Path(output_path).with_suffix('.part.mp4'))
@@ -993,6 +993,7 @@ def process_video_propainter(
         '-f', 'rawvideo', '-pix_fmt', 'rgb24',
         '-s', f'{fw}x{fh}', '-r', meta['fps_rational'], '-i', '-',
         *([*trim, '-i', video_path] if meta['has_audio'] else []),
+        '-map_metadata', '-1',
         *enc_flags, '-pix_fmt', 'yuv420p',
         *audio_args,
         '-movflags', '+faststart',

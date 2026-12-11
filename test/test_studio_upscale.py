@@ -202,7 +202,7 @@ class TestUpscaleGeometryAndSchedule(unittest.TestCase):
                 single_dts.append(dt)
         self.assertGreater(float(np.mean(double_dts)), float(np.mean(single_dts)) * 1.35)
 
-    def test_smart_hevc_encoder_and_one_tap_slim_compression(self):
+    def test_smart_universal_h264_aq_encoder_4k60_and_zalo_slim_transcode(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / 'Demo [99].mp4'
             p.write_bytes(b'00')
@@ -210,15 +210,26 @@ class TestUpscaleGeometryAndSchedule(unittest.TestCase):
             self.assertEqual(slim_out.name, 'Demo [99] [Nén nhẹ].mp4')
 
             enc = uw.pick_h264_encoder('ffmpeg', preset='4k')
-            # Must use H.265/HEVC hvc1 (Cách A) when hardware/software HEVC is available, else H.264 fallback
-            self.assertIn(enc[1], ('hevc_nvenc', 'hevc_videotoolbox', 'libx265', 'h264_nvenc', 'libx264'))
-            if 'hevc' in enc[1] or '265' in enc[1]:
-                self.assertIn('hvc1', enc)
+            # Must default to universal H.264 (avc1) Smart AQ so Zalo PC / Windows / iOS / Android play 100% natively
+            self.assertIn(enc[1], ('h264_nvenc', 'h264_videotoolbox', 'libx264'))
 
-            # Generate a 1.5s bloated 25 Mbps noisy+moving 720p30 test clip and verify 1-tap slim shrinks >40% keeping dims
+            import json
+            import subprocess
+
+            # Verify 4K 60fps (3840x2160 @ 60fps) encodes cleanly with the chosen H.264 Smart AQ encoder (Level 5.2)
+            clip_4k60 = Path(tmp) / 'test_4k60.mp4'
+            subprocess.run([
+                'ffmpeg', '-hide_banner', '-loglevel', 'error',
+                '-f', 'lavfi', '-i', 'color=c=navy:s=3840x2160:r=60:d=0.25',
+                *enc, '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-y', str(clip_4k60),
+            ], check=True)
+            meta_4k = uw.probe_video('ffprobe', str(clip_4k60))
+            self.assertEqual((meta_4k['width'], meta_4k['height']), (3840, 2160))
+            self.assertEqual(meta_4k['video_codec'], 'h264')
+
+            # Generate a 1.5s bloated 18 Mbps 720p30 test clip and verify 1-tap slim shrinks >40% keeping dims & H.264+AAC-LC
             bloated = Path(tmp) / 'bloated.mp4'
             slimmed = Path(tmp) / 'slimmed.mp4'
-            import subprocess
             subprocess.run([
                 'ffmpeg', '-hide_banner', '-loglevel', 'error',
                 '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=30:duration=1.5',
@@ -232,11 +243,44 @@ class TestUpscaleGeometryAndSchedule(unittest.TestCase):
             self.assertLess(slimmed.stat().st_size, bloated.stat().st_size * 0.60)
             meta = uw.probe_video('ffprobe', str(slimmed))
             self.assertEqual((meta['width'], meta['height']), (1280, 720))
+            self.assertEqual(meta['video_codec'], 'h264')
             self.assertTrue(meta['has_audio'])
 
-            # Second pass with force_slim=False on already-slimmed file must smart-skip without re-encoding!
-            res_skip = uw.compress_video_smart(str(slimmed), str(Path(tmp) / 'skip.mp4'), force_slim=False)
+            # Low-bitrate non-H.264 / Opus / bogus-metadata download (like Facebook AV1 / YouTube VP9 MKV)
+            # MUST NOT be skipped by auto-slim (force_slim=False): it must transcode to H.264 + AAC-LC + clean metadata!
+            incompat_mkv = Path(tmp) / 'fb_av1_like.mkv'
+            zalo_mp4 = Path(tmp) / 'fb_zalo_ready.mp4'
+            subprocess.run([
+                'ffmpeg', '-hide_banner', '-loglevel', 'error',
+                '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=25:duration=1.0',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.0',
+                '-c:v', 'mpeg4', '-b:v', '800k',
+                '-c:a', 'libopus', '-b:a', '64k',
+                '-metadata', 'date=10586',
+                '-metadata', 'title=' + ('🌊✨' * 200),
+                '-y', str(incompat_mkv),
+            ], check=True)
+            res_auto = inpaint.slim_video_direct(incompat_mkv, zalo_mp4, force_slim=False)
+            self.assertTrue(res_auto['ok'])
+            self.assertFalse(res_auto['skipped'], 'Incompatible non-H.264/Opus stream must be transcoded for Zalo')
+            # Must NOT bloat low-bitrate social videos by 4-6x when transcoding to H.264 for compatibility
+            self.assertLess(zalo_mp4.stat().st_size, incompat_mkv.stat().st_size * 1.55)
+            probe_raw = subprocess.check_output([
+                'ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(zalo_mp4),
+            ])
+            pinfo = json.loads(probe_raw.decode('utf-8'))
+            v_st = next(s for s in pinfo['streams'] if s['codec_type'] == 'video')
+            a_st = next(s for s in pinfo['streams'] if s['codec_type'] == 'audio')
+            self.assertEqual(v_st['codec_name'], 'h264')
+            self.assertEqual(a_st['codec_name'], 'aac')
+            self.assertEqual(a_st.get('profile'), 'LC')
+            self.assertNotIn('date', (pinfo.get('format') or {}).get('tags') or {})
+
+            # Second pass with force_slim=False on already-clean, low-bitrate H.264+AAC-LC MP4 must smart-skip in 0s!
+            res_skip = inpaint.slim_video_direct(zalo_mp4, Path(tmp) / 'skip2.mp4', force_slim=False)
             self.assertTrue(res_skip['skipped'])
+            res_skip_uw = uw.compress_video_smart(str(slimmed), str(Path(tmp) / 'skip.mp4'), force_slim=False)
+            self.assertTrue(res_skip_uw['skipped'])
 
 
 class TestUpscaleNeuralAndFidelity(unittest.TestCase):

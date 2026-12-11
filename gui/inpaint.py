@@ -118,6 +118,8 @@ def build_output_path(video_path: str | Path) -> Path:
     base_stem = src.stem
     if base_stem.endswith(' [clean]'):
         base_stem = base_stem[:-8]
+    if manager.needs_stem_cleanup(base_stem, max_chars=52):
+        base_stem = manager.sanitize_video_stem(base_stem, max_chars=46)
     cand = src.with_name(f'{base_stem} [clean].mp4')
     if not cand.exists():
         return cand
@@ -143,6 +145,8 @@ def build_upscale_output_path(
         if base_stem.endswith(suffix):
             base_stem = base_stem[:-len(suffix)]
             break
+    if manager.needs_stem_cleanup(base_stem, max_chars=52):
+        base_stem = manager.sanitize_video_stem(base_stem, max_chars=46)
     p_low = str(preset or '4k').lower().strip()
     if p_low in ('slim', 'compress'):
         tag = 'Nén nhẹ'
@@ -810,29 +814,29 @@ def run_upscale_job(
 _SLIM_ENC_CACHE: dict[str, list[str]] = {}
 
 
-def _pick_stdlib_hevc_encoder(ffmpeg_bin: str, maxrate_kbps: int) -> list[str]:
+def _pick_stdlib_h264_encoder(ffmpeg_bin: str, maxrate_kbps: int, cq: int = 24) -> list[str]:
     mr = f'{max(500, int(maxrate_kbps))}k'
     bs = f'{max(1000, int(maxrate_kbps) * 2)}k'
-    key = f'{ffmpeg_bin}|{mr}'
+    cq_s = str(int(cq))
+    key = f'h264_aq_v3|{ffmpeg_bin}|{cq_s}|{mr}'
     if key in _SLIM_ENC_CACHE:
         return _SLIM_ENC_CACHE[key]
     candidates = [
         [
-            '-c:v', 'hevc_nvenc', '-preset', 'p7', '-tune', 'hq', '-multipass', 'fullres',
-            '-rc', 'vbr', '-cq', '25', '-maxrate', mr, '-bufsize', bs,
+            '-c:v', 'h264_nvenc', '-preset', 'p7', '-tune', 'hq', '-multipass', 'fullres',
+            '-rc', 'vbr', '-cq', cq_s, '-maxrate', mr, '-bufsize', bs,
             '-spatial-aq', '1', '-temporal-aq', '1', '-rc-lookahead', '32',
-            '-bf', '4', '-b_ref_mode', 'middle', '-g', '120', '-tag:v', 'hvc1',
+            '-bf', '2', '-g', '120', '-profile:v', 'high', '-tag:v', 'avc1',
         ],
         [
-            '-c:v', 'hevc_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', '25',
-            '-maxrate', mr, '-bufsize', bs, '-spatial-aq', '1', '-g', '120', '-tag:v', 'hvc1',
+            '-c:v', 'h264_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', cq_s,
+            '-maxrate', mr, '-bufsize', bs, '-spatial-aq', '1',
+            '-bf', '2', '-g', '120', '-profile:v', 'high', '-tag:v', 'avc1',
         ],
-        ['-c:v', 'hevc_videotoolbox', '-q:v', '66', '-maxrate', mr, '-bufsize', bs, '-tag:v', 'hvc1'],
         [
-            '-c:v', 'h264_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', '23',
-            '-maxrate', mr, '-bufsize', bs, '-spatial-aq', '1', '-bf', '2', '-g', '120', '-profile:v', 'high',
+            '-c:v', 'h264_videotoolbox', '-q:v', '66',
+            '-maxrate', mr, '-bufsize', bs, '-profile:v', 'high', '-tag:v', 'avc1',
         ],
-        ['-c:v', 'libx265', '-crf', '25', '-maxrate', mr, '-bufsize', bs, '-preset', 'fast', '-tag:v', 'hvc1'],
     ]
     for enc in candidates:
         r = subprocess.run(
@@ -846,9 +850,15 @@ def _pick_stdlib_hevc_encoder(ffmpeg_bin: str, maxrate_kbps: int) -> list[str]:
         if r.returncode == 0:
             _SLIM_ENC_CACHE[key] = enc
             return enc
-    fb = ['-c:v', 'libx264', '-crf', '23', '-maxrate', mr, '-bufsize', bs, '-preset', 'faster']
+    fb = [
+        '-c:v', 'libx264', '-crf', cq_s, '-maxrate', mr, '-bufsize', bs,
+        '-preset', 'faster', '-profile:v', 'high', '-tag:v', 'avc1',
+    ]
     _SLIM_ENC_CACHE[key] = fb
     return fb
+
+
+_pick_stdlib_hevc_encoder = _pick_stdlib_h264_encoder
 
 
 def slim_video_direct(
@@ -858,8 +868,9 @@ def slim_video_direct(
     progress_cb=None,
     cancel_check=None,
 ) -> dict:
-    """Nén nhẹ H.265 Smart AQ (hvc1) trực tiếp bằng FFmpeg chuẩn (không cần tải 250 MB AI model),
-    dùng chung cho cả luồng tự động tối ưu ngay sau khi Tải xuống lẫn nút 1 chạm Nén nhẹ."""
+    """Nén nhẹ & chuẩn hoá MP4 tương thích 100% Zalo / Windows / iPhone / Android bằng Smart H.264 Multipass AQ (avc1 + AAC-LC + faststart):
+    - Tự chuyển các luồng AV1 / VP9 / HEVC / MKV / HE-AAC 24kHz / Opus sang H.264 avc1 + AAC-LC 48kHz sạch metadata.
+    - Giảm ~50%+ dung lượng cho luồng bitrate phình nặng; tự bỏ qua 0s nếu file đã là H.264 + AAC-LC nhẹ chuẩn."""
     ffmpeg_bin = shutil.which('ffmpeg') or 'ffmpeg'
     ffprobe_bin = shutil.which('ffprobe') or 'ffprobe'
     orig_bytes = video_path.stat().st_size
@@ -868,10 +879,12 @@ def slim_video_direct(
         capture_output=True, check=True, creationflags=NO_WINDOW,
     )
     info = json.loads((r.stdout or b'').decode('utf-8', 'replace'))
-    vs = next((s for s in (info.get('streams') or []) if s.get('codec_type') == 'video'), None)
+    streams = info.get('streams') or []
+    v_streams = [s for s in streams if s.get('codec_type') == 'video']
+    vs = v_streams[0] if v_streams else None
     if not vs:
         return {'ok': True, 'skipped': True, 'orig_bytes': orig_bytes, 'out_bytes': orig_bytes}
-    ast = next((s for s in (info.get('streams') or []) if s.get('codec_type') == 'audio'), None)
+    ast = next((s for s in streams if s.get('codec_type') == 'audio'), None)
     w = int(vs.get('width') or 1920)
     h = int(vs.get('height') or 1080)
     dur = max(0.05, float(vs.get('duration') or (info.get('format') or {}).get('duration') or 0.0))
@@ -883,13 +896,31 @@ def slim_video_direct(
             if float(d_s) > 0:
                 fps = float(n_s) / float(d_s)
 
+    vcodec = (vs.get('codec_name') or '').lower()
+    pix_fmt = (vs.get('pix_fmt') or '').lower()
+    acodec = (ast.get('codec_name') or '').lower() if ast else ''
+    aprofile = (ast.get('profile') or '').upper() if ast else ''
+    asr = int(ast.get('sample_rate') or 0) if ast else 0
+
+    is_clean_h264 = (
+        vcodec == 'h264'
+        and pix_fmt == 'yuv420p'
+        and video_path.suffix.lower() == '.mp4'
+        and len(v_streams) == 1
+    )
+    is_clean_aac = (
+        not ast
+        or (acodec == 'aac' and 'HE-AAC' not in aprofile and asr in (44100, 48000))
+    )
+    needs_compat_fix = not (is_clean_h264 and is_clean_aac)
+
     long_side = max(w, h)
     base_mbps = (
-        13.5 if long_side >= 3200
-        else 7.8 if long_side >= 2200
-        else 4.5 if long_side >= 1600
-        else 2.4 if long_side >= 1000
-        else 1.4
+        14.0 if long_side >= 3200
+        else 8.2 if long_side >= 2200
+        else 4.8 if long_side >= 1600
+        else 2.6 if long_side >= 1000
+        else 1.5
     )
     if 48.0 <= fps <= 125.0:
         base_mbps *= 1.15
@@ -899,22 +930,42 @@ def slim_video_direct(
         actual_bps = round(orig_bytes * 8.0 / dur)
     actual_mbps = actual_bps / 1_000_000.0
 
-    if not force_slim and 0 < actual_mbps <= base_mbps * 1.15:
+    if not force_slim and not needs_compat_fix and 0 < actual_mbps <= base_mbps * 1.15:
         return {'ok': True, 'skipped': True, 'orig_bytes': orig_bytes, 'out_bytes': orig_bytes, 'saved_pct': 0.0}
 
-    cap_mbps = max(0.65, min(base_mbps, actual_mbps * 0.58)) if (force_slim and actual_mbps > 0) else base_mbps
-    enc_opts = _pick_stdlib_hevc_encoder(ffmpeg_bin, round(cap_mbps * 1000))
-    acodec = (ast.get('codec_name') or '').lower() if ast else ''
-    audio_args = (['-c:a', 'copy'] if acodec in ('aac', 'mp3', 'alac') else ['-c:a', 'aac', '-b:a', '192k']) if ast else ['-an']
+    if force_slim and actual_mbps > 0:
+        cap_mbps = max(0.70, min(base_mbps, actual_mbps * 0.58))
+    elif needs_compat_fix and actual_mbps > 0:
+        # Giữ dung lượng tương đương bản AV1/VP9/HEVC gốc (không làm phình MB khi chuyển sang H.264 cho Zalo)
+        cap_mbps = min(base_mbps, max(0.85, actual_mbps * 1.12))
+    else:
+        cap_mbps = base_mbps
+    cq_val = 26 if cap_mbps < base_mbps * 0.65 else (25 if cap_mbps < base_mbps * 0.90 else 24)
+
+    if not ast:
+        audio_args = ['-an']
+    elif is_clean_aac:
+        audio_args = ['-c:a', 'copy']
+    else:
+        audio_args = ['-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '128k', '-ar', '48000']
     vf_args = ['-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2'] if (w % 2 or h % 2) else []
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = output_path.with_name(f'.{output_path.stem}.{os.getpid()}.slim.mp4')
     tmp_out.unlink(missing_ok=True)
+
+    # Nếu luồng hình ảnh đã là H.264 yuv420p sạch và bitrate đã nhẹ, chỉ cần đổi âm thanh HE-AAC/Opus -> AAC-LC (-c:v copy, 0.2s, 0% phình MB!)
+    if is_clean_h264 and needs_compat_fix and not force_slim and 0 < actual_mbps <= base_mbps * 1.15:
+        enc_opts = ['-c:v', 'copy']
+        vf_args = []
+    else:
+        enc_opts = _pick_stdlib_h264_encoder(ffmpeg_bin, round(cap_mbps * 1000), cq=cq_val)
+    pix_args = [] if enc_opts == ['-c:v', 'copy'] else ['-pix_fmt', 'yuv420p']
     cmd = [
         ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
         '-i', str(video_path), '-map', '0:v:0', *(['-map', '0:a:0?'] if ast else []),
-        *vf_args, *enc_opts, '-pix_fmt', 'yuv420p', *audio_args, '-movflags', '+faststart', '-y', str(tmp_out),
+        '-map_metadata', '-1',
+        *vf_args, *enc_opts, *pix_args, *audio_args, '-movflags', '+faststart', '-y', str(tmp_out),
     ]
     with subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -934,17 +985,17 @@ def slim_video_direct(
                     if dur > 0 and now - last_t >= 0.25:
                         last_t = now
                         pct = min(99.0, max(2.0, (us / 1_000_000.0) / dur * 96.0 + 2.0))
-                        progress_cb(f'Đang nén nhẹ H.265 Smart AQ ({enc_opts[1]})…', pct)
-        rc = proc.wait(timeout=120)
+                        progress_cb(f'Đang chuẩn hoá & nén nhẹ MP4 chuẩn Zalo ({enc_opts[1]})…', pct)
+        rc = proc.wait(timeout=180)
     if rc != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
         tmp_out.unlink(missing_ok=True)
         return {'ok': False, 'skipped': True}
 
     new_bytes = tmp_out.stat().st_size
-    if not force_slim and new_bytes > orig_bytes * 0.92:
+    if not force_slim and not needs_compat_fix and new_bytes > orig_bytes * 0.92:
         tmp_out.unlink(missing_ok=True)
         return {'ok': True, 'skipped': True, 'orig_bytes': orig_bytes, 'out_bytes': orig_bytes, 'saved_pct': 0.0}
-    if force_slim and new_bytes >= orig_bytes and output_path.resolve() != video_path.resolve():
+    if force_slim and not needs_compat_fix and new_bytes >= orig_bytes and output_path.resolve() != video_path.resolve():
         shutil.copy2(video_path, tmp_out)
         new_bytes = tmp_out.stat().st_size
 
