@@ -297,13 +297,13 @@ def compute_roi_bounds(
     box: dict,
     frame_w: int,
     frame_h: int,
-    min_pad: int = 48,
+    min_pad: int = 56,
 ) -> tuple[int, int, int, int]:
-    """Tính khung ROI có đệm ngữ cảnh xung quanh logo và chia hết cho 8 (không cần resize)."""
+    """Tính khung ROI có đệm ngữ cảnh rộng xung quanh logo và chia hết cho 8 (hỗ trợ tự mở biên nét chữ bị cắt mép)."""
     bx0, by0, bx1, by1 = _box_to_pixels(box, frame_w, frame_h)
     bw, bh = bx1 - bx0, by1 - by0
-    pad_x = min(80, max(min_pad, bw // 6))
-    pad_y = min(72, max(min_pad, bh // 3))
+    pad_x = min(96, max(min_pad, bw // 5))
+    pad_y = min(88, max(min_pad, bh // 3))
     rx0 = max(0, bx0 - pad_x)
     ry0 = max(0, by0 - pad_y)
     rx1 = min(frame_w, bx1 + pad_x)
@@ -392,16 +392,23 @@ def build_group_frame_mask(
         if b['mode'] == 'box':
             combined[ly0:ly1, lx0:lx1] = 255
             continue
-        # Lấy thêm viền ngữ cảnh bên ngoài khung chọn để grey_opening không tạo bóng giả ở mép cắt
-        ctx = 24
+        # Cho phép nét chữ khởi phát bên trong khung chọn tự mở biên thêm tối đa +36px nếu người dùng kéo hơi hẹp mép chữ
+        ctx = 36
         cx0, cy0 = max(0, lx0 - ctx), max(0, ly0 - ctx)
         cx1, cy1 = min(rw, lx1 + ctx), min(rh, ly1 + ctx)
         ctx_patch = roi_frame[cy0:cy1, cx0:cx1]
-        ctx_mask = extract_stroke_mask(
+        ctx_mask_bool = extract_stroke_mask(
             ctx_patch, mode=b['mode'], sensitivity=b['sensitivity'], dilate_px=b['dilate_px'],
-        )
-        sub_mask = ctx_mask[ly0 - cy0:ly1 - cy0, lx0 - cx0:lx1 - cx0]
-        combined[ly0:ly1, lx0:lx1] = np.maximum(combined[ly0:ly1, lx0:lx1], sub_mask)
+        ) > 0
+        if np.any(ctx_mask_bool):
+            in_gate = np.zeros_like(ctx_mask_bool)
+            in_gate[ly0 - cy0:ly1 - cy0, lx0 - cx0:lx1 - cx0] = True
+            in_seeds = ctx_mask_bool & in_gate
+            if np.any(in_seeds):
+                connected = ndimage.binary_propagation(in_seeds, mask=ctx_mask_bool)
+                combined[cy0:cy1, cx0:cx1] = np.maximum(
+                    combined[cy0:cy1, cx0:cx1], connected.astype(np.uint8) * 255,
+                )
     return combined
 
 
@@ -434,11 +441,13 @@ def _try_build_static_3d_logo_masks(
         return None
 
     med_crop = np.median(sample_crops, axis=0).astype(np.float32)
+    q75, q25 = np.percentile(sample_crops.astype(np.float32), [75, 25], axis=0)
+    temp_iqr = (q75 - q25).max(axis=2)
     temp_mad = np.median(np.abs(sample_crops.astype(np.float32) - med_crop[None]), axis=0).max(axis=2)
 
     sens = float(np.clip(sensitivity, 0.0, 1.0))
     high_th = 28.0 - 20.0 * sens
-    low_th = max(5.5, high_th * 0.45)
+    low_th = max(5.5, high_th * 0.44)
 
     k_small = max(9, min(19, (min(med_crop.shape[0], med_crop.shape[1]) // 8) | 1)) | 1
     k_big = max(k_small, min(65, int(min(bh, bw) * 0.68) | 1)) | 1
@@ -455,16 +464,17 @@ def _try_build_static_3d_logo_masks(
             med_t = torch.from_numpy(med_crop).to('cuda').permute(2, 0, 1).unsqueeze(0)
             op_s = _gpu_grey_open_2d(med_t, k_small)
             op_b = _gpu_grey_open_2d(med_t, k_big) if k_big > k_small else op_s
-            cl_b = _gpu_grey_close_2d(med_t, k_big)
+            cl_s = _gpu_grey_close_2d(med_t, k_small)
+            cl_b = _gpu_grey_close_2d(med_t, k_big) if k_big > k_small else cl_s
             pos_m = torch.maximum((med_t - op_s).clamp_min_(0.0), (med_t - op_b).clamp_min_(0.0))[0]
-            neg_m = (cl_b - med_t).clamp_min_(0.0)[0]
+            neg_m = torch.maximum((cl_s - med_t).clamp_min_(0.0), (cl_b - med_t).clamp_min_(0.0))[0]
             pos_score = torch.maximum(
                 torch.maximum(pos_m.amin(0) * 1.32, (0.2126 * pos_m[0] + 0.7152 * pos_m[1] + 0.0722 * pos_m[2]) * 0.88),
-                pos_m.amax(0) * 0.50,
+                pos_m.amax(0) * 0.52,
             ).cpu().numpy()
             neg_score = torch.maximum(
-                neg_m.amax(0) * 0.65,
-                (0.2126 * neg_m[0] + 0.7152 * neg_m[1] + 0.0722 * neg_m[2]) * 0.95,
+                neg_m.amax(0) * 0.68,
+                (0.2126 * neg_m[0] + 0.7152 * neg_m[1] + 0.0722 * neg_m[2]) * 0.98,
             ).cpu().numpy()
             bg_est = op_b[0].permute(1, 2, 0).cpu().numpy()
     else:
@@ -473,23 +483,38 @@ def _try_build_static_3d_logo_masks(
             np.stack([_fast_grey_opening_2d(med_crop[:, :, c], k_big) for c in range(3)], axis=2)
             if k_big > k_small else op_s
         )
-        cl_b = np.stack([_fast_grey_closing_2d(med_crop[:, :, c], k_big) for c in range(3)], axis=2)
+        cl_s = np.stack([_fast_grey_closing_2d(med_crop[:, :, c], k_small) for c in range(3)], axis=2)
+        cl_b = (
+            np.stack([_fast_grey_closing_2d(med_crop[:, :, c], k_big) for c in range(3)], axis=2)
+            if k_big > k_small else cl_s
+        )
         pos_m = np.maximum(np.maximum(0.0, med_crop - op_s), np.maximum(0.0, med_crop - op_b))
-        neg_m = np.maximum(0.0, cl_b - med_crop)
+        neg_m = np.maximum(np.maximum(0.0, cl_s - med_crop), np.maximum(0.0, cl_b - med_crop))
         pos_score = np.maximum(
             np.maximum(np.min(pos_m, axis=2) * 1.32, (0.2126 * pos_m[:, :, 0] + 0.7152 * pos_m[:, :, 1] + 0.0722 * pos_m[:, :, 2]) * 0.88),
-            np.max(pos_m, axis=2) * 0.50,
+            np.max(pos_m, axis=2) * 0.52,
         )
         neg_score = np.maximum(
-            np.max(neg_m, axis=2) * 0.65,
-            (0.2126 * neg_m[:, :, 0] + 0.7152 * neg_m[:, :, 1] + 0.0722 * neg_m[:, :, 2]) * 0.95,
+            np.max(neg_m, axis=2) * 0.68,
+            (0.2126 * neg_m[:, :, 0] + 0.7152 * neg_m[:, :, 1] + 0.0722 * neg_m[:, :, 2]) * 0.98,
         )
         bg_est = op_b
 
     sy0, sy1 = ly0 - cy0, ly1 - cy0
     sx0, sx1 = lx0 - cx0, lx1 - cx0
+    ch, cw = med_crop.shape[:2]
 
-    static_seeds = (pos_score >= high_th) & (temp_mad <= 18.0)
+    # Hạt giống (seeds) bắt buộc khởi phát BÊN TRONG px_box và đứng yên thực sự (loại bỏ hoàn toàn đốm hoa/cây rung nhẹ ven đường)
+    in_box_gate = np.zeros((ch, cw), dtype=bool)
+    in_box_gate[sy0:sy1, sx0:sx1] = True
+    static_seeds = in_box_gate & (pos_score >= high_th) & (temp_mad <= 13.5) & (temp_iqr <= 24.0)
+    s_lbl, n_sl = ndimage.label(static_seeds)
+    if n_sl > 0:
+        ssz = np.bincount(s_lbl.ravel())
+        skeep = ssz >= 14
+        skeep[0] = False
+        static_seeds = skeep[s_lbl]
+
     seeds_sub = static_seeds[sy0:sy1, sx0:sx1]
     n_seed_px = int(seeds_sub.sum())
     if n_seed_px < 14:
@@ -515,40 +540,46 @@ def _try_build_static_3d_logo_masks(
     if float(present_samples.mean()) < 0.58:
         return None
 
-    # Lan hysteresis ra toàn bộ thân chữ 3D + viền bóng 3D tối gắn liền ngay sát cạnh chữ
-    bright_grow = (pos_score >= low_th) & (temp_mad <= 25.0)
+    # Lan hysteresis tự mở biên ra toàn vùng [cx0:cx1, cy0:cy1] (+44px ngoài px_box) để bắt trọn chữ 'V', 'S' bị cắt mép,
+    # cộng với lan truyền địa trắc 42px bắt trọn các chi tiết đen gắn liền (như chóp cánh đen chim hải âu & khối bóng 3D)!
+    bright_grow = (pos_score >= low_th) & (temp_mad <= 19.0) & (temp_iqr <= 32.0)
     bright_core = ndimage.binary_propagation(static_seeds, mask=bright_grow)
-    halo_zone = ndimage.binary_dilation(bright_core, structure=_disk_kernel(10))
-    bevel_or_shadow = halo_zone & (temp_mad <= 20.0) & ((neg_score >= max(8.5, low_th * 0.85)) | (pos_score >= max(8.0, low_th * 0.80)))
-    full_static = ndimage.binary_propagation(bright_core, mask=(bright_core | bevel_or_shadow))
-    core_sub = full_static[sy0:sy1, sx0:sx1]
 
-    lbl, n_comp = ndimage.label(core_sub)
+    wing_reach = ndimage.binary_dilation(bright_core, structure=_disk_kernel(42))
+    dark_connected = wing_reach & (neg_score >= max(10.5, low_th * 1.12)) & (temp_mad <= 14.0) & (temp_iqr <= 25.0)
+    halo_zone = ndimage.binary_dilation(bright_core, structure=_disk_kernel(12))
+    bevel_or_glow = halo_zone & (temp_mad <= 16.0) & (temp_iqr <= 28.0) & (
+        (neg_score >= max(7.2, low_th * 0.80)) | (pos_score >= max(6.2, low_th * 0.72))
+    )
+    core_ext = ndimage.binary_propagation(bright_core, mask=(bright_core | dark_connected | bevel_or_glow))
+
+    lbl, n_comp = ndimage.label(core_ext)
     if n_comp > 0:
         csizes = np.bincount(lbl.ravel())
-        ckeep = csizes >= 12
+        ckeep = csizes >= 14
         ckeep[0] = False
-        core_sub = ckeep[lbl]
-    if not np.any(core_sub):
+        core_ext = ckeep[lbl]
+    if not np.any(core_ext):
         return None
 
-    # Lấp các lỗ rỗng nhỏ nằm trọn bên trong nét chữ 3D dày (<= 260 px), giữ nguyên khe nền sạch giữa các dòng chữ
-    filled = ndimage.binary_fill_holes(core_sub)
-    holes = filled & (~core_sub)
+    # Lấp kín hoàn toàn lỗ rỗng nhỏ nằm trong thân chữ 3D (vd ruột chữ O, Ờ, B, A <= 600 px)
+    filled = ndimage.binary_fill_holes(core_ext)
+    holes = filled & (~core_ext)
     hl_lbl, n_hl = ndimage.label(holes)
     if n_hl > 0:
         hsizes = np.bincount(hl_lbl.ravel())
-        pin = hsizes <= 260
+        pin = hsizes <= 600
         pin[0] = False
-        core_sub = core_sub | pin[hl_lbl]
+        core_ext = core_ext | pin[hl_lbl]
 
-    core_sub = ndimage.binary_closing(core_sub, structure=np.ones((3, 3), dtype=bool))
-    eff_dil = max(int(dilate_px or 0), 5 if float(core_sub.mean()) > 0.10 else int(dilate_px or 0))
-    final_sub_u8 = (
-        (ndimage.binary_dilation(core_sub, structure=_disk_kernel(eff_dil)).astype(np.uint8) * 255)
-        if eff_dil > 0 else (core_sub.astype(np.uint8) * 255)
+    core_ext = ndimage.binary_closing(core_ext, structure=np.ones((3, 3), dtype=bool))
+    is_large_3d = float(core_ext[sy0:sy1, sx0:sx1].mean()) > 0.10
+    eff_dil = max(int(dilate_px or 0), 7 if is_large_3d else int(dilate_px or 0))
+    final_ext_u8 = (
+        (ndimage.binary_dilation(core_ext, structure=_disk_kernel(eff_dil)).astype(np.uint8) * 255)
+        if eff_dil > 0 else (core_ext.astype(np.uint8) * 255)
     )
-    empty_sub_u8 = np.zeros((bh, bw), dtype=np.uint8)
+    empty_ext_u8 = np.zeros((ch, cw), dtype=np.uint8)
 
     # Đối chiếu cực nhanh (<25ms cho 2.288 khung) để tắt mask ở đúng những khung logo chớp tắt/ẩn
     out_map: dict[int, np.ndarray] = {}
@@ -559,7 +590,7 @@ def _try_build_static_3d_logo_masks(
         dl = float(np.abs(f_vec - logo_vec).mean())
         db = float(np.abs(f_vec - bg_vec).mean())
         is_on = (dl <= max(28.0, logo_bg_gap * 0.52)) and (dl < db * 0.88)
-        out_map[idx] = final_sub_u8 if is_on else empty_sub_u8
+        out_map[idx] = final_ext_u8 if is_on else empty_ext_u8
     return out_map
 
 
@@ -603,7 +634,7 @@ def build_temporal_group_masks(
             act_set = set(active_idx)
             return [box_full if idx in act_set else empty_full for idx in range(n)]
 
-        ctx = 28
+        ctx = 44
         cx0, cy0 = max(0, lx0 - ctx), max(0, ly0 - ctx)
         cx1, cy1 = min(rw, lx1 + ctx), min(rh, ly1 + ctx)
         static_map = _try_build_static_3d_logo_masks(
@@ -615,15 +646,15 @@ def build_temporal_group_masks(
             shared_full_cache: dict[int, np.ndarray] = {}
             out_list: list[np.ndarray] = []
             for idx in range(n):
-                sub_m = static_map.get(idx)
-                if sub_m is None or not np.any(sub_m):
+                ext_m = static_map.get(idx)
+                if ext_m is None or not np.any(ext_m):
                     out_list.append(empty_full)
                 else:
-                    sid = id(sub_m)
+                    sid = id(ext_m)
                     full_m = shared_full_cache.get(sid)
                     if full_m is None:
                         full_m = np.zeros((rh, rw), dtype=np.uint8)
-                        full_m[ly0:ly1, lx0:lx1] = sub_m
+                        full_m[cy0:cy1, cx0:cx1] = ext_m
                         shared_full_cache[sid] = full_m
                     out_list.append(full_m)
             return out_list
@@ -649,7 +680,7 @@ def build_temporal_group_masks(
                 combined_list[idx][ly0:ly1, lx0:lx1] = 255
             continue
 
-        ctx = 24
+        ctx = 44
         cx0, cy0 = max(0, lx0 - ctx), max(0, ly0 - ctx)
         cx1, cy1 = min(rw, lx1 + ctx), min(rh, ly1 + ctx)
 
@@ -659,10 +690,10 @@ def build_temporal_group_masks(
             ref_samples=ref_samples, t_bounds=(b['t_start'], b['t_end']),
         )
         if static_map is not None:
-            for idx, sub_m in static_map.items():
-                if np.any(sub_m):
-                    combined_list[idx][ly0:ly1, lx0:lx1] = np.maximum(
-                        combined_list[idx][ly0:ly1, lx0:lx1], sub_m,
+            for idx, ext_m in static_map.items():
+                if np.any(ext_m):
+                    combined_list[idx][cy0:cy1, cx0:cx1] = np.maximum(
+                        combined_list[idx][cy0:cy1, cx0:cx1], ext_m,
                     )
             continue
 
@@ -1062,7 +1093,7 @@ def _inpaint_single_segment(
             progress_cb('ProPainter: đang lan truyền điểm ảnh thật từ các khung lân cận', 0.44)
 
         masked_frames = frames_work * (1 - masks_work)
-        sub_prop = min(48, eff_sub)
+        sub_prop = min(180, n)
         if n > sub_prop:
             upd_frames_list, upd_masks_list = [], []
             pad_len = 8
@@ -1091,8 +1122,8 @@ def _inpaint_single_segment(
 
         comp_frames: list[np.ndarray | None] = [None] * n
         half_win = max(1, neighbor_length // 2)
-        neighbor_stride = max(1, min(neighbor_length - 2, round(neighbor_length * 0.75))) if neighbor_length >= 6 else half_win
-        ref_num = min(4, max(2, eff_sub // max(1, ref_stride))) if n > eff_sub else -1
+        neighbor_stride = max(1, min(neighbor_length - 2, round(neighbor_length * 0.70))) if neighbor_length >= 6 else half_win
+        ref_num = min(8, max(4, n // max(1, ref_stride))) if n > eff_sub else -1
         steps = list(range(0, n, neighbor_stride))
 
         for step_idx, f in enumerate(steps):
@@ -1209,12 +1240,12 @@ def inpaint_roi_sequence_propainter(
 def plan_accelerated_inpaint(
     roi_masks: list[np.ndarray],
     fps: float = 30.0,
-    max_work_area: int = 98_304,
+    max_work_area: int = 156_000,
 ) -> dict:
-    """Lập kế hoạch tăng tốc ProPainter (giữ đỉnh VRAM ~2 GB, tăng tốc 15-100x cho logo lớn & video 60fps):
-    1) Thu gọn khung ROI bám sát bao lồi thực sự của Mask + đệm ngữ cảnh 28px chia hết cho 8.
-    2) Đưa kích thước nội suy nội bộ về chuẩn huấn luyện gốc của ProPainter (~432x240 ≈ 98k px) khi người dùng kéo khung quá rộng.
-    3) Với video 50/60fps dài, nội suy trên các khung khóa 20-30fps giúp mở rộng tầm nhìn thời gian gấp 2-3x và tăng tốc gấp 2-3x."""
+    """Lập kế hoạch tăng tốc & tăng nét nền khâu ProPainter (đỉnh VRAM ~3 GB, sắc nét vạch đường/dầm cầu):
+    1) Thu gọn khung ROI bám sát bao lồi thực sự của Mask + đệm ngữ cảnh 32px chia hết cho 8.
+    2) Nâng độ phân giải làm việc nội bộ lên ~156k px (~496x312, sắc nét hơn 60% so với 98k px) mà vẫn tránh tràn WDDM VRAM.
+    3) Với video 50/60fps dài, cố định bước nhảy keyframe 30fps (stride=2) để chuyển động xe/dầm cầu mượt và không bóng mờ."""
     n = len(roi_masks)
     if n == 0:
         return {'has_active': False, 'tight_box': (0, 0, 0, 0), 'work_size': (0, 0), 'scale': 1.0, 'temporal_stride': 1}
@@ -1232,8 +1263,8 @@ def plan_accelerated_inpaint(
         return {'has_active': False, 'tight_box': (0, 0, rw, rh), 'work_size': (rw, rh), 'scale': 1.0, 'temporal_stride': 1}
 
     ys, xs = np.where(union_m)
-    tx0, tx1 = _align_interval_8(max(0, int(xs.min()) - 28), min(rw, int(xs.max()) + 29), rw, min_size=64)
-    ty0, ty1 = _align_interval_8(max(0, int(ys.min()) - 28), min(rh, int(ys.max()) + 29), rh, min_size=64)
+    tx0, tx1 = _align_interval_8(max(0, int(xs.min()) - 32), min(rw, int(xs.max()) + 33), rw, min_size=64)
+    ty0, ty1 = _align_interval_8(max(0, int(ys.min()) - 32), min(rh, int(ys.max()) + 33), rh, min_size=64)
     tw, th = tx1 - tx0, ty1 - ty0
 
     scale = min(1.0, math.sqrt(float(max_work_area) / max(1.0, float(tw * th))))
@@ -1242,9 +1273,7 @@ def plan_accelerated_inpaint(
     if ww >= tw and wh >= th:
         ww, wh, scale = tw, th, 1.0
 
-    t_stride = 1
-    if float(fps or 30.0) >= 45.0 and n >= 24:
-        t_stride = 3 if (tw * th >= 130_000 and n >= 180) else 2
+    t_stride = 2 if (float(fps or 30.0) >= 45.0 and n >= 24) else 1
 
     return {
         'has_active': True,
@@ -1611,9 +1640,9 @@ def process_video_propainter(
                 weights_dir=weights_dir,
                 device_str=device_str,
                 fp16=fp16,
-                subvideo_length=32,
+                subvideo_length=36,
                 neighbor_length=10,
-                max_segment=72,
+                max_segment=120,
                 progress_cb=_on_prog,
             )
         except torch.cuda.OutOfMemoryError:
@@ -1795,8 +1824,8 @@ def build_mask_preview_overlay(
         rx0, ry0, rx1, ry1 = g['roi']
         roi_crop = img[ry0:ry1, rx0:rx1]
         if video_path and os.path.isfile(video_path):
-            t_end = min(120.0, g['t_end']) if g['t_end'] < 3000.0 else 60.0
-            refs = _sample_global_roi_frames(ffmpeg_bin, video_path, g['roi'], g['t_start'], max(g['t_start'] + 2.0, t_end), 18)
+            t_end = min(180.0, g['t_end']) if g['t_end'] < 3000.0 else 90.0
+            refs = _sample_global_roi_frames(ffmpeg_bin, video_path, g['roi'], g['t_start'], max(g['t_start'] + 2.0, t_end), 28)
             gmask = build_temporal_group_masks([roi_crop], g, timestamp, 30.0, ref_samples=refs)[0]
         else:
             gmask = build_group_frame_mask(roi_crop, g, timestamp)

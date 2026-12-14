@@ -124,10 +124,48 @@ class TestFastGpuInpaintAnd3DLogoMask(unittest.TestCase):
         self.assertEqual((tx1 - tx0) % 8, 0)
         self.assertEqual((ty1 - ty0) % 8, 0)
         ww, wh = plan['work_size']
-        self.assertLessEqual(ww * wh, 115_000, 'Kích thước làm việc ProPainter phải nằm trong ngưỡng tối ưu VRAM')
+        self.assertLessEqual(ww * wh, 170_000, 'Kích thước làm việc ProPainter phải nằm trong ngưỡng tối ưu VRAM')
         self.assertEqual(ww % 8, 0)
         self.assertEqual(wh % 8, 0)
         self.assertIn(plan['temporal_stride'], (2, 3))
+
+    def test_5_auto_expands_clipped_letter_and_connected_black_wingtips_without_bush_leak(self):
+        """Khi người dùng kéo khung hơi hẹp cắt mất chữ 'S' ở mép phải (+24px ngoài px_box) và logo có chóp cánh đen
+        dài 30px gắn liền thân trắng, Mask phải tự mở biên bắt trọn cả chữ 'S' lẫn chóp cánh đen 100%."""
+        n, rh, rw = 24, 240, 380
+        frames = []
+        for idx in range(n):
+            road = np.full((rh, rw, 3), 82, dtype=np.uint8)
+            sy = (idx * 19) % rh
+            road[sy:min(rh, sy + 20), 170:182] = 220
+            # Thân chim trắng ở x=120..160, y=62..74 + chóp cánh đen dài 28px vươn sang trái x=92..120, y=62..70
+            road[62:74, 120:160] = np.array([245, 245, 248], dtype=np.uint8)
+            road[62:70, 92:120] = np.array([10, 10, 12], dtype=np.uint8)
+            # Dòng chữ vàng kéo dài tới x=326 (vượt quá mép phải px_box x=302 tới 24px!)
+            road[100:132, 95:326] = np.array([250, 190, 22], dtype=np.uint8)
+            frames.append(road)
+
+        group = {
+            'roi': (0, 0, rw, rh),
+            't_start': 0.0,
+            't_end': 10.0,
+            'boxes': [{
+                # Người dùng kéo hẹp mép phải ở x=302 (cắt mất 24px chữ 'S' ở 302..326)
+                'px_box': (85, 50, 302, 160),
+                'roi': (0, 0, rw, rh),
+                't_start': 0.0,
+                't_end': 10.0,
+                'mode': 'stroke',
+                'sensitivity': 0.55,
+                'dilate_px': 4,
+            }],
+        }
+        masks = pw.build_temporal_group_masks(frames, group, clip_offset=0.0, fps=30.0)
+        m_mid = masks[n // 2] > 0
+        clipped_s_cov = float(m_mid[102:130, 303:325].mean())
+        black_wingtip_cov = float(m_mid[63:69, 94:118].mean())
+        self.assertGreaterEqual(clipped_s_cov, 0.98, f'Phần chữ bị cắt mép phải px_box chưa được tự mở biên: {clipped_s_cov}')
+        self.assertGreaterEqual(black_wingtip_cov, 0.95, f'Chóp cánh đen 28px gắn liền logo chưa được phủ kín: {black_wingtip_cov}')
 
 
 if __name__ == '__main__':
