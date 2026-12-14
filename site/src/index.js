@@ -74,15 +74,18 @@ else
     BASE_DL="${REPO_RELEASES}/download/studio-v\${LATEST_VER}"
   fi
   if [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then
-    ZIP_URL="\${BASE_DL}/yt-dlp-studio-macos.zip"
+    ZIP_NAME="yt-dlp-studio-macos.zip"
+    ZIP_URL="\${BASE_DL}/\${ZIP_NAME}"
     echo "-> Nhan dien Mac chip Apple Silicon ($ARCH) - dang tai ban native M1-M6 \${LATEST_VER:+(v$LATEST_VER)}..."
   else
-    ZIP_URL="\${BASE_DL}/yt-dlp-studio-macos-intel.zip"
+    ZIP_NAME="yt-dlp-studio-macos-intel.zip"
+    ZIP_URL="\${BASE_DL}/\${ZIP_NAME}"
     echo "-> Nhan dien Mac chip Intel ($ARCH) - dang tai ban native Intel \${LATEST_VER:+(v$LATEST_VER)}..."
   fi
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
-  curl -fL --retry 3 --retry-delay 2 --progress-bar "$ZIP_URL" -o "$TMP_DIR/studio.zip"
+  curl -fL --retry 3 --retry-delay 2 --progress-bar "$ZIP_URL" -o "$TMP_DIR/studio.zip" || \\
+    curl -fL --retry 3 --retry-delay 2 --progress-bar "https://ytdlp.luangroup.asia/\${ZIP_NAME}" -o "$TMP_DIR/studio.zip"
   ditto -x -k "$TMP_DIR/studio.zip" "$TMP_DIR/out"
   rm -rf "$APP_DEST"
   mv "$TMP_DIR/out/yt-dlp Studio.app" "$APP_DEST"
@@ -225,10 +228,16 @@ async function getWebStatus(ctx) {
 
 async function redirectReleaseAsset(ctx, assetName) {
   const m = await getManifest(ctx, false);
-  const version = m?.data?.version ? String(m.data.version).replace(/[^0-9.]/g, '') : '';
-  const targetUrl = version
-    ? `${REPO_RELEASES}/download/studio-v${version}/${assetName}`
-    : `${LATEST_DOWNLOAD}/${assetName}`;
+  const d = m?.data;
+  const explicitMap = {
+    'yt-dlp-studio-macos.dmg': d?.macos?.dmg_url,
+    'yt-dlp-studio-macos.zip': d?.macos?.zip_url || d?.macos?.url,
+    'yt-dlp-studio-macos-intel.dmg': d?.macos_intel?.dmg_url,
+    'yt-dlp-studio-macos-intel.zip': d?.macos_intel?.zip_url || d?.macos_intel?.url,
+  };
+  const version = d?.version ? String(d.version).replace(/[^0-9.]/g, '') : '';
+  const targetUrl = explicitMap[assetName]
+    || (version ? `${REPO_RELEASES}/download/studio-v${version}/${assetName}` : `${LATEST_DOWNLOAD}/${assetName}`);
   return new Response(null, {
     status: 302,
     headers: {

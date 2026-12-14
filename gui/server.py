@@ -1753,7 +1753,7 @@ def check_update(apply_now=False):
         if sys.platform == 'darwin':
             is_arm = platform.machine().lower() in ('arm64', 'aarch64')
             pkg = manifest.get('macos' if is_arm else 'macos_intel') or manifest.get('macos')
-            if not pkg or not pkg.get('url'):
+            if not pkg or not pkg.get('url') or parse_version(pkg.get('version') or latest) <= parse_version(STUDIO_VERSION):
                 set_update(status='latest', latest=latest, checked_at=int(time.time()))
                 return
             bundle = mac_app_bundle()

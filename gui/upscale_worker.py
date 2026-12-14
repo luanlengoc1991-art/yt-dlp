@@ -29,6 +29,7 @@ import torch.nn.functional as F
 import contextlib
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+BELOW_NORMAL_PRIORITY = getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0x00004000) if os.name == 'nt' else 0
 _MODEL_CACHE: dict = {}
 _ENC_CACHE: dict[str, list[str]] = {}
 _WARP_GRID_CACHE: dict[tuple, torch.Tensor] = {}
@@ -421,7 +422,7 @@ def prescan_video_cadence(
     in_w: int = 1280,
     in_h: int = 720,
 ) -> dict:
-    """Quét nhanh bản thu nhỏ (~0.3s) theo đúng chiều dọc/ngang để lập lịch khử lặp & bù hụt khung Arc-Length."""
+    """Quét nhanh bản thu nhỏ (~0.3s) bằng giải mã phần cứng GPU + tính toán EMD trên Tensor GPU."""
     if in_h > in_w * 1.15:
         tw, th = 90, 160
     elif abs(in_w - in_h) <= max(in_w, in_h) * 0.15:
@@ -429,40 +430,73 @@ def prescan_video_cadence(
     else:
         tw, th = 160, 90
     tbytes = tw * th * 3
-    cmd = [
-        ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
-        '-i', video_path,
-        '-vf', f'scale={tw}:{th}:flags=fast_bilinear',
-    ]
-    if is_vfr and fps_rational:
-        cmd += ['-r', fps_rational]
-    cmd += ['-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    use_cuda = torch.cuda.is_available()
+    hw_attempts = (['-hwaccel', 'cuda' if use_cuda else 'auto'], [])
+
     diffs: list[float] = []
     emds: list[float] = []
     gray_thumbs: list[np.ndarray] = []
-    prev_arr: np.ndarray | None = None
-    prev_sorted: np.ndarray | None = None
-    try:
-        assert proc.stdout is not None
-        while True:
-            buf = proc.stdout.read(tbytes)
-            if not buf or len(buf) < tbytes:
-                break
-            curr_arr = np.frombuffer(buf, dtype=np.uint8).astype(np.float32)
-            rgb_3 = curr_arr.reshape(-1, 3)
-            curr_sorted = np.sort(rgb_3, axis=0)
-            if len(gray_thumbs) < 7200:
-                gray_thumbs.append(rgb_3.mean(axis=1).astype(np.float16))
-            if prev_arr is not None and prev_sorted is not None:
-                diffs.append(float(np.abs(curr_arr - prev_arr).mean()))
-                emds.append(float(np.abs(curr_sorted - prev_sorted).mean()))
-            prev_arr = curr_arr
-            prev_sorted = curr_sorted
-    finally:
-        with contextlib.suppress(Exception):
-            proc.terminate()
-        proc.wait(timeout=10)
+    calc_dev = torch.device('cuda' if use_cuda else 'cpu')
+
+    for hw_args in hw_attempts:
+        diffs.clear()
+        emds.clear()
+        gray_thumbs.clear()
+        cmd = [
+            ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+            *hw_args,
+            '-i', video_path,
+            '-vf', f'scale={tw}:{th}:flags=fast_bilinear',
+        ]
+        if is_vfr and fps_rational:
+            cmd += ['-r', fps_rational]
+        cmd += ['-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        prev_f: torch.Tensor | None = None
+        prev_sorted: torch.Tensor | None = None
+        chunk_frames = 64
+        try:
+            assert proc.stdout is not None
+            with torch.inference_mode():
+                while True:
+                    buf = proc.stdout.read(tbytes * chunk_frames)
+                    if not buf or len(buf) < tbytes:
+                        break
+                    n_f = len(buf) // tbytes
+                    valid = memoryview(buf)[:n_f * tbytes]
+                    arr_u8 = np.frombuffer(valid, dtype=np.uint8).reshape(n_f, tw * th, 3).copy()
+                    try:
+                        frames_f = torch.from_numpy(arr_u8).to(device=calc_dev, dtype=torch.float32)
+                        sorted_f = torch.sort(frames_f, dim=1)[0]
+                    except torch.cuda.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                        calc_dev = torch.device('cpu')
+                        if prev_f is not None:
+                            prev_f = prev_f.cpu()
+                        if prev_sorted is not None:
+                            prev_sorted = prev_sorted.cpu()
+                        frames_f = torch.from_numpy(arr_u8).to(dtype=torch.float32)
+                        sorted_f = torch.sort(frames_f, dim=1)[0]
+
+                    if len(gray_thumbs) < 7200:
+                        take_n = min(n_f, 7200 - len(gray_thumbs))
+                        g_np = frames_f[:take_n].mean(dim=2).to(torch.float16).cpu().numpy()
+                        gray_thumbs.extend(g_np[k] for k in range(take_n))
+
+                    cat_f = torch.cat([prev_f, frames_f], dim=0) if prev_f is not None else frames_f
+                    cat_s = torch.cat([prev_sorted, sorted_f], dim=0) if prev_sorted is not None else sorted_f
+                    if cat_f.shape[0] >= 2:
+                        diffs.extend((cat_f[1:] - cat_f[:-1]).abs().mean(dim=(1, 2)).cpu().tolist())
+                        emds.extend((cat_s[1:] - cat_s[:-1]).abs().mean(dim=(1, 2)).cpu().tolist())
+                    prev_f = frames_f[-1:]
+                    prev_sorted = sorted_f[-1:]
+        finally:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+            proc.wait(timeout=10)
+        if diffs or gray_thumbs:
+            break
+
     if not diffs:
         return detect_pulldown_and_true_times(np.zeros(0, dtype=np.float32), in_fps)
     t_frames = (
@@ -553,43 +587,51 @@ class _FaceONet(nn.Module):
         return F.softmax(self.dense6_1(x), dim=1), self.dense6_2(x), self.dense6_3(x)
 
 
-def _load_face_detector(weights_dir: Path | None) -> tuple[_FacePNet, _FaceRNet, _FaceONet] | None:
+def _load_face_detector(
+    weights_dir: Path | None,
+    device_type: str = 'auto',
+) -> tuple[_FacePNet, _FaceRNet, _FaceONet] | None:
     if weights_dir is None:
         return None
     p_p, r_p, o_p = weights_dir / 'pnet.pt', weights_dir / 'rnet.pt', weights_dir / 'onet.pt'
     if not (p_p.is_file() and r_p.is_file() and o_p.is_file()):
         return None
-    key = ('mtcnn_cpu', str(weights_dir))
+    dev_str = 'cuda' if (device_type == 'auto' and torch.cuda.is_available()) else ('cpu' if device_type == 'auto' else device_type)
+    key = (f'mtcnn_{dev_str}', str(weights_dir))
     if key in _MODEL_CACHE:
         return _MODEL_CACHE[key]
     with contextlib.suppress(Exception):
+        dev = torch.device(dev_str)
         pnet = _FacePNet().eval()
         pnet.load_state_dict(torch.load(p_p, map_location='cpu', weights_only=True))
         rnet = _FaceRNet().eval()
         rnet.load_state_dict(torch.load(r_p, map_location='cpu', weights_only=True))
         onet = _FaceONet().eval()
         onet.load_state_dict(torch.load(o_p, map_location='cpu', weights_only=True))
+        pnet.to(dev)
+        rnet.to(dev)
+        onet.to(dev)
         _MODEL_CACHE[key] = (pnet, rnet, onet)
         return _MODEL_CACHE[key]
+    if dev_str != 'cpu':
+        return _load_face_detector(weights_dir, device_type='cpu')
     return None
 
 
 @torch.inference_mode()
-def detect_max_face_confidence(sample_frames: list[np.ndarray], weights_dir: Path | None = None) -> float:
-    """Trả về xác suất khuôn mặt cao nhất [0..1] qua các khung mẫu (~25ms tổng cộng trên CPU)."""
-    if not sample_frames:
-        return 0.0
-    nets = _load_face_detector(weights_dir)
-    if nets is None:
-        return 0.0
+def _detect_face_on_device(
+    sample_frames: list[np.ndarray],
+    nets: tuple[_FacePNet, _FaceRNet, _FaceONet],
+) -> float:
     pnet, rnet, onet = nets
+    dev = next(pnet.parameters()).device
     best_conf = 0.0
     for rgb_u8 in sample_frames:
         if rgb_u8 is None or rgb_u8.ndim != 3 or rgb_u8.shape[2] < 3:
             continue
         h, w = rgb_u8.shape[:2]
         sc0 = 420.0 / max(1, h, w)
-        t = torch.from_numpy(np.ascontiguousarray(rgb_u8[:, :, :3])).permute(2, 0, 1).unsqueeze(0).float()
+        t = torch.from_numpy(np.ascontiguousarray(rgb_u8[:, :, :3])).to(device=dev).permute(2, 0, 1).unsqueeze(0).float()
         t = F.interpolate(t, size=(max(32, round(h * sc0)), max(32, round(w * sc0))), mode='area')
         im_norm = (t - 127.5) * 0.0078125
         _, _, sh, sw = im_norm.shape
@@ -618,7 +660,7 @@ def detect_max_face_confidence(sample_frames: list[np.ndarray], weights_dir: Pat
         b = b[b[:, 4].argsort(descending=True)[:96]]
         r_crops = []
         valid_b = []
-        for row in b:
+        for row in b.cpu():
             x1, y1, x2, y2 = max(0, int(row[0])), max(0, int(row[1])), min(sw, int(row[2])), min(sh, int(row[3]))
             if x2 - x1 >= 12 and y2 - y1 >= 12:
                 r_crops.append(F.interpolate(im_norm[:, :, y1:y2, x1:x2], size=(24, 24), mode='area').permute(0, 1, 3, 2))
@@ -631,7 +673,7 @@ def detect_max_face_confidence(sample_frames: list[np.ndarray], weights_dir: Pat
             continue
         o_crops = [
             F.interpolate(im_norm[:, :, valid_b[idx][1]:valid_b[idx][3], valid_b[idx][0]:valid_b[idx][2]], size=(48, 48), mode='area').permute(0, 1, 3, 2)
-            for idx in keep[:32].tolist()
+            for idx in keep[:32].cpu().tolist()
         ]
         op, _, _ = onet(torch.cat(o_crops, dim=0))
         conf = float(op[:, 1].max().item())
@@ -642,8 +684,25 @@ def detect_max_face_confidence(sample_frames: list[np.ndarray], weights_dir: Pat
     return best_conf
 
 
+@torch.inference_mode()
+def detect_max_face_confidence(sample_frames: list[np.ndarray], weights_dir: Path | None = None) -> float:
+    """Trả về xác suất khuôn mặt cao nhất [0..1] ưu tiên chạy trên GPU (~6ms), chỉ lùi về CPU khi GPU đầy 100% VRAM."""
+    if not sample_frames:
+        return 0.0
+    nets = _load_face_detector(weights_dir, device_type='auto')
+    if nets is None:
+        return 0.0
+    try:
+        return _detect_face_on_device(sample_frames, nets)
+    except torch.cuda.OutOfMemoryError:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        cpu_nets = _load_face_detector(weights_dir, device_type='cpu')
+        return _detect_face_on_device(sample_frames, cpu_nets) if cpu_nets is not None else 0.0
+
+
 def sample_video_frames(ffmpeg_bin: str, video_path: str, duration: float, in_w: int, in_h: int) -> list[np.ndarray]:
-    """Lấy tối đa 5 khung hình đại diện rải đều khắp video (~0.1s) để nhận diện có người hay video thường."""
+    """Lấy tối đa 5 khung hình đại diện rải đều khắp video (~0.08s bằng giải mã phần cứng GPU) để nhận diện có người hay video thường."""
     sc = min(1.0, 420.0 / max(1, in_w, in_h))
     sw = max(32, round(in_w * sc / 2) * 2)
     sh = max(32, round(in_h * sc / 2) * 2)
@@ -652,17 +711,20 @@ def sample_video_frames(ffmpeg_bin: str, video_path: str, duration: float, in_w:
     stamps = [0.0] if dur < 1.2 else [round(dur * r, 2) for r in (0.12, 0.32, 0.52, 0.72, 0.88)]
     frames: list[np.ndarray] = []
     for ts in stamps:
-        cmd = [
-            ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
-            *(['-ss', f'{ts:.2f}'] if ts > 0 else []),
-            '-i', video_path,
-            '-frames:v', '1',
-            '-vf', f'scale={sw}:{sh}:flags=fast_bilinear',
-            '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
-        ]
-        r = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
-        if r.returncode == 0 and r.stdout and len(r.stdout) >= nbytes:
-            frames.append(np.frombuffer(r.stdout[:nbytes], dtype=np.uint8).reshape(sh, sw, 3).copy())
+        for hw_args in (['-hwaccel', 'auto'], []):
+            cmd = [
+                ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+                *hw_args,
+                *(['-ss', f'{ts:.2f}'] if ts > 0 else []),
+                '-i', video_path,
+                '-frames:v', '1',
+                '-vf', f'scale={sw}:{sh}:flags=fast_bilinear',
+                '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
+            ]
+            r = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
+            if r.returncode == 0 and r.stdout and len(r.stdout) >= nbytes:
+                frames.append(np.frombuffer(r.stdout[:nbytes], dtype=np.uint8).reshape(sh, sw, 3).copy())
+                break
     return frames
 
 
@@ -757,15 +819,15 @@ def load_srvgg_model(
 
 
 def infer_srvgg_tiled(
-    model: SRVGGNetCompact,
+    model: nn.Module,
     x: torch.Tensor,
     tile: int = 512,
     overlap: int = 24,
 ) -> torch.Tensor:
     """Chạy SRVGG theo ô có biên halo thực (khớp 100% kết quả toàn khung hình, không vệt nối, không tràn VRAM)."""
     b, c, h, w = x.shape
-    s = model.upscale
-    halo = max(int(overlap), model.num_conv + 2)
+    s = int(getattr(model, 'upscale', 2))
+    halo = max(int(overlap), int(getattr(model, 'num_conv', 16)) + 2)
     if h <= tile and w <= tile:
         return model(x)
 
@@ -786,6 +848,72 @@ def infer_srvgg_tiled(
             sx1 = sx0 + (x1 - x0) * s
             out[:, :, y0 * s:y1 * s, x0 * s:x1 * s] = sr_patch[:, :, sy0:sy1, sx0:sx1]
     return out
+
+
+def run_sr_with_gpu_full_fallback(
+    sr_model: nn.Module,
+    lr: torch.Tensor,
+    device: torch.device,
+    use_tiling: bool = True,
+    rife_model: nn.Module | None = None,
+    force_simulated_cuda: bool = False,
+) -> tuple[torch.Tensor, torch.device, bool]:
+    """Ưu tiên chạy 100% trên GPU — chỉ khi GPU đầy 100% VRAM ở cả mức tile nhỏ nhất mới lùi về CPU:
+    1) Chạy full-frame (hoặc tile=512) trên GPU.
+    2) Nếu VRAM chật (OutOfMemoryError): giải phóng cache VRAM -> hạ bậc tile GPU 384 -> 256 (vẫn giữ 100% trên GPU!).
+    3) CHỈ KHI ngay cả tile=256 trên GPU vẫn đầy 100% VRAM: tự động chuyển sang CPU FP32 để hoàn tất video."""
+    is_cuda = (device.type == 'cuda') or bool(force_simulated_cuda)
+    if not is_cuda:
+        out = infer_srvgg_tiled(sr_model, lr, tile=384, overlap=36) if use_tiling else sr_model(lr)
+        return out, device, use_tiling
+
+    try:
+        out = infer_srvgg_tiled(sr_model, lr, tile=512, overlap=36) if use_tiling else sr_model(lr)
+        return out, device, use_tiling
+    except torch.cuda.OutOfMemoryError:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    for gpu_tile in (384, 256):
+        try:
+            out = infer_srvgg_tiled(sr_model, lr, tile=gpu_tile, overlap=36)
+            return out, device, True
+        except torch.cuda.OutOfMemoryError:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    emit('GPU đã đầy 100% VRAM — tự động chuyển phần còn lại sang CPU để hoàn tất…')
+    cpu_dev = torch.device('cpu')
+    sr_model.to(cpu_dev, dtype=torch.float32)
+    if rife_model is not None:
+        rife_model.to(cpu_dev, dtype=torch.float32)
+    lr_cpu = lr.to(device=cpu_dev, dtype=torch.float32).contiguous()
+    out_cpu = infer_srvgg_tiled(sr_model, lr_cpu, tile=384, overlap=36)
+    return out_cpu, cpu_dev, True
+
+
+def tensor_rgb_to_yuv420p_array(frame_chw: torch.Tensor) -> np.ndarray:
+    """Chuyển trực tiếp Tensor RGB [0..1] sang mảng phẳng YUV420p chuẩn ITU-R BT.709 (TV range) ngay trên GPU:
+    - Loại bỏ 100% gánh nặng CPU libswscale rgb24->yuv420p bên trong FFmpeg.
+    - Giảm đúng 50% băng thông DMA & ống dẫn pipe (12.44 MB/khung 4K thay vì 24.88 MB/khung)."""
+    x = frame_chw.unsqueeze(0) if frame_chw.ndim == 3 else frame_chw
+    _, _, h, w = x.shape
+    h2 = max(2, (h // 2) * 2)
+    w2 = max(2, (w // 2) * 2)
+    rgb = x[:1, :3, :h2, :w2].float().clamp(0.0, 1.0)
+    r, g, b = rgb[0, 0], rgb[0, 1], rgb[0, 2]
+    y_u8 = (16.0 + 46.5594 * r + 156.6288 * g + 15.8118 * b + 0.5).clamp(16.0, 235.0).to(torch.uint8)
+    sub = F.avg_pool2d(rgb, kernel_size=2, stride=2)[0]
+    rs, gs, bs = sub[0], sub[1], sub[2]
+    u_u8 = (128.0 - 25.66415 * rs - 86.33585 * gs + 112.0 * bs + 0.5).clamp(16.0, 240.0).to(torch.uint8)
+    v_u8 = (128.0 + 112.0 * rs - 101.73025 * gs - 10.26975 * bs + 0.5).clamp(16.0, 240.0).to(torch.uint8)
+    planar = torch.cat([y_u8.reshape(-1), u_u8.reshape(-1), v_u8.reshape(-1)], dim=0)
+    return planar.cpu().numpy()
+
+
+def tensor_rgb_to_yuv420p_bytes(frame_chw: torch.Tensor) -> bytes:
+    """Trả về chuỗi byte thô YUV420p BT.709 (W*H*3//2 bytes) tính toán trực tiếp trên Tensor."""
+    return tensor_rgb_to_yuv420p_array(frame_chw).tobytes()
 
 
 def fidelity_blend(
@@ -1190,14 +1318,20 @@ def probe_video(ffprobe_bin: str, video_path: str) -> dict:
     }
 
 
+def _cpu_h264_encoder(maxrate: str, bufsize: str, crf: str = '23') -> list[str]:
+    return [
+        '-c:v', 'libx264', '-crf', crf, '-maxrate', maxrate, '-bufsize', bufsize,
+        '-preset', 'faster', '-profile:v', 'high', '-tag:v', 'avc1',
+    ]
+
+
 def pick_h264_encoder(
     ffmpeg_bin: str,
     preset: str = '4k',
     maxrate_mbps: float | None = None,
 ) -> list[str]:
-    """Chọn bộ mã hóa phần cứng Smart H.264 Multipass AQ (avc1):
-    giảm ~50-55% dung lượng nhờ NVENC p7 + multipass fullres + Spatial/Temporal AQ + Lookahead 32,
-    đồng thời tương thích 100% mọi trình phát Zalo PC, Zalo Điện thoại, Windows 7/10/11, macOS, iPhone, Android."""
+    """Chọn bộ mã hóa phần cứng GPU Smart H.264 Multipass AQ (NVENC -> QSV -> AMF -> VideoToolbox):
+    - Ưu tiên 100% GPU phần cứng; tuyệt đối KHÔNG đóng băng cache ở libx264 khi GPU chỉ đang tạm đầy phiên/VRAM."""
     p_low = str(preset or '4k').lower().strip()
     if maxrate_mbps is not None and maxrate_mbps > 0:
         mr_val = float(maxrate_mbps)
@@ -1210,9 +1344,9 @@ def pick_h264_encoder(
     cq_h264 = '24'
     maxrate = f'{max(500, round(mr_val * 1000))}k'
     bufsize = f'{max(1000, round(mr_val * 2000))}k'
-    cache_key = f'h264_aq_v2|{ffmpeg_bin}|{cq_h264}|{maxrate}'
+    cache_key = f'h264_aq_v4|{ffmpeg_bin}|{cq_h264}|{maxrate}'
     if cache_key in _ENC_CACHE:
-        return _ENC_CACHE[cache_key]
+        return list(_ENC_CACHE[cache_key])
     candidates = [
         [
             '-c:v', 'h264_nvenc', '-preset', 'p7', '-tune', 'hq', '-multipass', 'fullres',
@@ -1221,9 +1355,18 @@ def pick_h264_encoder(
             '-bf', '2', '-g', '120', '-profile:v', 'high', '-tag:v', 'avc1',
         ],
         [
-            '-c:v', 'h264_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', cq_h264,
+            '-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', cq_h264,
             '-maxrate', maxrate, '-bufsize', bufsize, '-spatial-aq', '1',
             '-bf', '2', '-g', '120', '-profile:v', 'high', '-tag:v', 'avc1',
+        ],
+        [
+            '-c:v', 'h264_qsv', '-preset', 'veryslow', '-global_quality', cq_h264,
+            '-maxrate', maxrate, '-bufsize', bufsize, '-profile:v', 'high', '-tag:v', 'avc1',
+        ],
+        [
+            '-c:v', 'h264_amf', '-quality', 'quality', '-rc', 'vbr_peak',
+            '-qp_i', cq_h264, '-qp_p', cq_h264, '-maxrate', maxrate, '-bufsize', bufsize,
+            '-profile:v', 'high', '-tag:v', 'avc1',
         ],
         [
             '-c:v', 'h264_videotoolbox', '-q:v', '66',
@@ -1239,13 +1382,8 @@ def pick_h264_encoder(
         r = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
         if r.returncode == 0:
             _ENC_CACHE[cache_key] = enc
-            return enc
-    fallback = [
-        '-c:v', 'libx264', '-crf', '23', '-maxrate', maxrate, '-bufsize', bufsize,
-        '-preset', 'faster', '-profile:v', 'high', '-tag:v', 'avc1',
-    ]
-    _ENC_CACHE[cache_key] = fallback
-    return fallback
+            return list(enc)
+    return _cpu_h264_encoder(maxrate, bufsize)
 
 
 pick_video_encoder = pick_h264_encoder
@@ -1320,6 +1458,9 @@ def compress_video_smart(
     tmp_out.unlink(missing_ok=True)
 
     enc_opts = pick_h264_encoder(ffmpeg_bin, preset='slim', maxrate_mbps=cap_mbps)
+    maxrate_str = f'{max(500, round(cap_mbps * 1000))}k'
+    bufsize_str = f'{max(1000, round(cap_mbps * 2000))}k'
+    cpu_enc_opts = _cpu_h264_encoder(maxrate_str, bufsize_str)
     audio_args = (
         choose_audio_encode_args(
             meta.get('audio_codec'),
@@ -1328,41 +1469,90 @@ def compress_video_smart(
         )
         if meta['has_audio'] else ['-an']
     )
-    # Đảm bảo kích thước chẵn cho yuv420p
-    vf_args = ['-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2'] if (in_w % 2 or in_h % 2) else []
+    even_dims = (in_w % 2 == 0 and in_h % 2 == 0)
+    is_high_bd = ('10' in str(meta.get('pix_fmt') or '') or '12' in str(meta.get('pix_fmt') or ''))
+    vf_args = [] if even_dims else ['-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']
+    map_args = ['-map', '0:v:0', *(['-map', '0:a:0?'] if meta['has_audio'] else []), '-map_metadata', '-1']
 
-    emit('Đang nén nhẹ MP4 chuẩn Zalo (Smart H.264 AQ · giữ nguyên nét & FPS gốc)…', 3.0)
-    cmd = [
-        ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats',
-        '-progress', 'pipe:1',
-        '-i', str(src_file),
-        '-map', '0:v:0',
-        *(['-map', '0:a:0?'] if meta['has_audio'] else []),
-        '-map_metadata', '-1',
-        *vf_args,
-        *enc_opts,
-        '-pix_fmt', 'yuv420p',
-        *audio_args,
-        '-movflags', '+faststart',
-        '-y', str(tmp_out),
-    ]
-    with subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding='utf-8', errors='replace', creationflags=NO_WINDOW,
-    ) as proc:
-        last_emit = 0.0
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            if line.startswith('out_time_us='):
-                with contextlib.suppress(ValueError):
-                    us = int(line.split('=', 1)[1].strip())
-                    now = time.perf_counter()
-                    if dur > 0 and now - last_emit >= 0.25:
-                        last_emit = now
-                        pct = min(98.5, max(3.0, (us / 1_000_000.0) / dur * 96.0 + 3.0))
-                        emit(f'Đang nén nhẹ MP4 chuẩn Zalo ({enc_opts[1]})…', pct)
-        err_txt = (proc.stderr.read() if proc.stderr else '').strip()
-        rc = proc.wait(timeout=120)
+    attempts: list[dict] = []
+    if enc_opts[1] == 'h264_nvenc':
+        if even_dims and not is_high_bd:
+            attempts.append({
+                'mode': 'gpu_zero_copy',
+                'encoder': 'h264_nvenc',
+                'low_priority': False,
+                'cmd': [
+                    ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+                    '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda',
+                    '-i', str(src_file), *map_args, *enc_opts, *audio_args,
+                    '-movflags', '+faststart', '-y', str(tmp_out),
+                ],
+            })
+        attempts.append({
+            'mode': 'gpu_hybrid',
+            'encoder': 'h264_nvenc',
+            'low_priority': False,
+            'cmd': [
+                ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+                '-hwaccel', 'cuda',
+                '-i', str(src_file), *map_args, *vf_args, *enc_opts, '-pix_fmt', 'yuv420p', *audio_args,
+                '-movflags', '+faststart', '-y', str(tmp_out),
+            ],
+        })
+    elif enc_opts[1] != 'libx264':
+        attempts.append({
+            'mode': 'gpu_hybrid',
+            'encoder': enc_opts[1],
+            'low_priority': False,
+            'cmd': [
+                ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+                '-hwaccel', 'auto',
+                '-i', str(src_file), *map_args, *vf_args, *enc_opts, '-pix_fmt', 'yuv420p', *audio_args,
+                '-movflags', '+faststart', '-y', str(tmp_out),
+            ],
+        })
+    attempts.append({
+        'mode': 'cpu_fallback',
+        'encoder': 'libx264',
+        'low_priority': True,
+        'cmd': [
+            ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+            '-i', str(src_file), *map_args, *vf_args, *cpu_enc_opts, '-pix_fmt', 'yuv420p', *audio_args,
+            '-movflags', '+faststart', '-y', str(tmp_out),
+        ],
+    })
+
+    emit('Đang nén nhẹ MP4 chuẩn Zalo (GPU Zero-Copy Smart H.264 AQ · giữ nguyên nét & FPS gốc)…', 3.0)
+    rc = 1
+    err_txt = ''
+    used_encoder = enc_opts[1]
+    for att_idx, att in enumerate(attempts):
+        tmp_out.unlink(missing_ok=True)
+        used_encoder = att['encoder']
+        flags = NO_WINDOW | (BELOW_NORMAL_PRIORITY if att['low_priority'] else 0)
+        if att['mode'] == 'cpu_fallback' and att_idx > 0:
+            _ENC_CACHE.clear()
+            emit('GPU đang đầy 100% VRAM/phiên — tạm chuyển sang CPU cho lượt này…', 3.0)
+        with subprocess.Popen(
+            att['cmd'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding='utf-8', errors='replace', creationflags=flags,
+        ) as proc:
+            last_emit = 0.0
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if line.startswith('out_time_us='):
+                    with contextlib.suppress(ValueError):
+                        us = int(line.split('=', 1)[1].strip())
+                        now = time.perf_counter()
+                        if dur > 0 and now - last_emit >= 0.25:
+                            last_emit = now
+                            pct = min(98.5, max(3.0, (us / 1_000_000.0) / dur * 96.0 + 3.0))
+                            lbl = 'GPU Zero-Copy' if att['mode'] == 'gpu_zero_copy' else used_encoder
+                            emit(f'Đang nén nhẹ MP4 chuẩn Zalo ({lbl})…', pct)
+            err_txt = (proc.stderr.read() if proc.stderr else '').strip()
+            rc = proc.wait(timeout=180)
+        if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+            break
     if rc != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
         tmp_out.unlink(missing_ok=True)
         raise RuntimeError(err_txt[-400:] or 'FFmpeg lỗi khi nén nhẹ video MP4')
@@ -1399,7 +1589,7 @@ def compress_video_smart(
         'out_bytes': new_bytes,
         'saved_pct': saved_pct,
         'elapsed_ms': round((time.perf_counter() - t0) * 1000.0, 1),
-        'encoder': enc_opts[1],
+        'encoder': used_encoder,
     }
     emit(f'Hoàn tất nén nhẹ (-{saved_pct}%)', 100.0, result=res)
     return res
@@ -1463,6 +1653,7 @@ def process_video_upscale(
     use_half = bool(fp16 and auto_half)
     if device.type == 'cuda':
         torch.backends.cudnn.benchmark = True
+        torch.set_num_threads(min(4, max(1, (os.cpu_count() or 4) // 4)))
 
     sr_name, dni_name, model_label = choose_sr_weights(in_w, in_h, out_w, out_h)
     sr_weight = weights_dir / sr_name
@@ -1525,6 +1716,7 @@ def process_video_upscale(
 
     dec_cmd = [
         ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+        '-hwaccel', 'auto',
         '-i', video_path,
     ]
     if is_vfr and meta.get('fps_rational'):
@@ -1533,7 +1725,8 @@ def process_video_upscale(
 
     enc_cmd = [
         ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
-        '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+        '-f', 'rawvideo', '-pix_fmt', 'yuv420p',
+        '-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
         '-s', f'{out_w}x{out_h}',
         '-r', fps_plan['out_fps_rational'],
         '-i', '-',
@@ -1547,10 +1740,15 @@ def process_video_upscale(
         enc_cmd += ['-i', video_path, '-map', '0:v:0', '-map', '1:a:0?', *audio_args]
     else:
         enc_cmd += ['-map', '0:v:0']
-    enc_cmd += ['-map_metadata', '-1', *enc_opts, '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-y', str(tmp_out)]
+    enc_cmd += [
+        '-map_metadata', '-1', *enc_opts, '-pix_fmt', 'yuv420p',
+        '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+        '-movflags', '+faststart', '-y', str(tmp_out),
+    ]
 
+    enc_flags = NO_WINDOW | (BELOW_NORMAL_PRIORITY if enc_opts[1] == 'libx264' else 0)
     dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
-    enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+    enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=enc_flags)
 
     read_q: queue.Queue = queue.Queue(maxsize=3)
     write_q: queue.Queue = queue.Queue(maxsize=4)
@@ -1610,8 +1808,7 @@ def process_video_upscale(
     last_emit = 0.0
 
     def _to_u8_cpu(frame_chw: torch.Tensor) -> np.ndarray:
-        u8 = (frame_chw[0].permute(1, 2, 0) * 255.0 + 0.5).clamp(0.0, 255.0).to(torch.uint8)
-        return u8.contiguous().cpu().numpy()
+        return tensor_rgb_to_yuv420p_array(frame_chw)
 
     stab_prev_raw: torch.Tensor | None = None
     stab_curr_raw: torch.Tensor | None = None
@@ -1691,15 +1888,25 @@ def process_video_upscale(
                     lr = lr.contiguous(memory_format=torch.channels_last)
 
                 base = F.interpolate(lr, size=(out_h, out_w), mode='bicubic', align_corners=False)
-                try:
-                    if use_tiling:
-                        sr_raw = infer_srvgg_tiled(sr_model, lr, tile=512, overlap=36)
-                    else:
-                        sr_raw = sr_model(lr)
-                except torch.cuda.OutOfMemoryError:
-                    torch.cuda.empty_cache()
-                    use_tiling = True
-                    sr_raw = infer_srvgg_tiled(sr_model, lr, tile=448, overlap=36)
+                sr_raw, used_dev, use_tiling = run_sr_with_gpu_full_fallback(
+                    sr_model, lr, device=device, use_tiling=use_tiling, rife_model=rife_model,
+                )
+                if used_dev.type != device.type:
+                    device = used_dev
+                    dtype = torch.float32
+                    batch_size = 1
+                    torch.set_num_threads(max(2, (os.cpu_count() or 4) - 1))
+                    base = base.to(device=device, dtype=dtype)
+                    if prev_hr is not None:
+                        prev_hr = prev_hr.to(device=device, dtype=dtype)
+                    if prev_pad is not None:
+                        prev_pad = prev_pad.to(device=device, dtype=dtype)
+                    if prev_feat is not None:
+                        prev_feat = prev_feat.to(device=device, dtype=dtype)
+                    if stab_prev_raw is not None:
+                        stab_prev_raw = stab_prev_raw.to(device=device, dtype=dtype)
+                    if stab_curr_raw is not None:
+                        stab_curr_raw = stab_curr_raw.to(device=device, dtype=dtype)
 
                 hr_batch = fidelity_blend(sr_raw, base, out_h=out_h, out_w=out_w, profile=prof_cfg)
 

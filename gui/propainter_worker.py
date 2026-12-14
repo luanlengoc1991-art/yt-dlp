@@ -22,6 +22,7 @@ from PIL import Image
 from scipy import ndimage
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+BELOW_NORMAL_PRIORITY = getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0x00004000) if os.name == 'nt' else 0
 _MODEL_CACHE: dict = {}
 _ENC_CACHE: dict[str, list[str]] = {}
 
@@ -803,9 +804,11 @@ def probe_video(ffprobe_bin: str, video_path: str) -> dict:
 
 def pick_h264_encoder(ffmpeg_bin: str) -> list[str]:
     if ffmpeg_bin in _ENC_CACHE:
-        return _ENC_CACHE[ffmpeg_bin]
+        return list(_ENC_CACHE[ffmpeg_bin])
     candidates = [
         ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', '21', '-b:v', '0'],
+        ['-c:v', 'h264_qsv', '-preset', 'faster', '-global_quality', '21'],
+        ['-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '21', '-qp_p', '21'],
         ['-c:v', 'h264_videotoolbox', '-q:v', '65'],
     ]
     for enc in candidates:
@@ -817,12 +820,11 @@ def pick_h264_encoder(ffmpeg_bin: str) -> list[str]:
         try:
             if subprocess.run(cmd, capture_output=True, timeout=5, creationflags=NO_WINDOW).returncode == 0:
                 _ENC_CACHE[ffmpeg_bin] = enc
-                return enc
+                return list(enc)
         except (OSError, subprocess.TimeoutExpired):
             continue
-    fallback = ['-c:v', 'libx264', '-crf', '17', '-preset', 'fast']
-    _ENC_CACHE[ffmpeg_bin] = fallback
-    return fallback
+    # Không cache libx264 để lần kế tiếp tự quay lại GPU ngay khi GPU hết đầy
+    return ['-c:v', 'libx264', '-crf', '17', '-preset', 'fast']
 
 
 def _sample_global_roi_frames(
@@ -838,7 +840,7 @@ def _sample_global_roi_frames(
     span = max(1.0, t_end - t_start)
     sample_fps = max(0.4, min(4.0, target_samples / span))
     cmd = [
-        ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+        ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-hwaccel', 'auto',
         '-ss', f'{t_start:.3f}', '-t', f'{span:.3f}', '-i', video_path,
         '-vf', f'fps={sample_fps:.4f},crop={rw}:{rh}:{rx0}:{ry0}',
         '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-',
@@ -878,7 +880,7 @@ def _decode_roi_frames(
     if duration_sec is not None and duration_sec > 0:
         trim += ['-t', f'{duration_sec:.3f}']
     cmd = [
-        ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+        ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-hwaccel', 'auto',
         *trim, '-i', video_path,
         '-vf', f'crop={rw}:{rh}:{rx0}:{ry0}',
         '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-',
@@ -950,14 +952,42 @@ def process_video_propainter(
         def _on_prog(msg: str, frac: float, _b=base_pct, _s=span_pct):
             emit(msg, _b + _s * (0.08 + 0.90 * frac))
 
-        pred_rois = inpaint_roi_sequence_propainter(
-            roi_frames, roi_masks,
-            propainter_dir=propainter_dir,
-            weights_dir=weights_dir,
-            device_str=device_str,
-            fp16=fp16,
-            progress_cb=_on_prog,
-        )
+        import torch
+        try:
+            pred_rois = inpaint_roi_sequence_propainter(
+                roi_frames, roi_masks,
+                propainter_dir=propainter_dir,
+                weights_dir=weights_dir,
+                device_str=device_str,
+                fp16=fp16,
+                progress_cb=_on_prog,
+            )
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            try:
+                emit('GPU VRAM đang gần đầy — hạ cỡ lô ProPainter trên GPU…', base_pct + span_pct * 0.12)
+                pred_rois = inpaint_roi_sequence_propainter(
+                    roi_frames, roi_masks,
+                    propainter_dir=propainter_dir,
+                    weights_dir=weights_dir,
+                    device_str=device_str,
+                    fp16=True,
+                    subvideo_length=24,
+                    neighbor_length=6,
+                    progress_cb=_on_prog,
+                )
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                emit('GPU đã đầy 100% VRAM — tạm chuyển sang CPU hoàn tất vùng xóa logo…', base_pct + span_pct * 0.15)
+                pred_rois = inpaint_roi_sequence_propainter(
+                    roi_frames, roi_masks,
+                    propainter_dir=propainter_dir,
+                    weights_dir=weights_dir,
+                    device_str='cpu',
+                    fp16=False,
+                    subvideo_length=32,
+                    progress_cb=_on_prog,
+                )
         group_results.append({
             'roi': g['roi'],
             'pred': pred_rois,
@@ -972,13 +1002,54 @@ def process_video_propainter(
     if duration_sec is not None and duration_sec > 0:
         trim += ['-t', f'{duration_sec:.3f}']
 
-    dec_cmd = [
-        ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
-        *trim, '-i', video_path,
-        '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-',
-    ]
+    def _run_blend_export(chosen_enc_flags: list[str], low_prio: bool = False) -> tuple[int, bytes, int]:
+        dec_cmd = [
+            ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-hwaccel', 'auto',
+            *trim, '-i', video_path,
+            '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-',
+        ]
+        enc_cmd = [
+            ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-y',
+            '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+            '-s', f'{fw}x{fh}', '-r', meta['fps_rational'], '-i', '-',
+            *([*trim, '-i', video_path] if meta['has_audio'] else []),
+            '-map_metadata', '-1',
+            *chosen_enc_flags, '-pix_fmt', 'yuv420p',
+            *audio_args,
+            '-movflags', '+faststart',
+            out_tmp,
+        ]
+        flags = NO_WINDOW | (BELOW_NORMAL_PRIORITY if low_prio else 0)
+        dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+        enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+        cur_idx = 0
+        try:
+            assert dec.stdout is not None and enc.stdin is not None
+            while True:
+                buf = dec.stdout.read(frame_bytes)
+                if len(buf) < frame_bytes:
+                    break
+                frame = np.frombuffer(buf, dtype=np.uint8).reshape((fh, fw, 3)).copy()
+                for gr in group_results:
+                    if cur_idx < len(gr['pred']) and np.any(gr['masks'][cur_idx]):
+                        frame = blend_roi_into_frame(frame, gr['pred'][cur_idx], gr['masks'][cur_idx], gr['roi'])
+                try:
+                    enc.stdin.write(frame.tobytes())
+                except BrokenPipeError:
+                    break
+                cur_idx += 1
+                if cur_idx % 30 == 0:
+                    emit('Đang ghép vùng sạch vào khung gốc & xuất MP4', min(99.0, 84.0 + 15.0 * cur_idx / n_expected))
+        finally:
+            if dec.stdout:
+                dec.stdout.close()
+            if enc.stdin:
+                enc.stdin.close()
+            dec.wait()
+            _, e_bytes = enc.communicate()
+        return enc.returncode, e_bytes or b'', cur_idx
+
     enc_flags = pick_h264_encoder(ffmpeg_bin)
-    is_trimmed = bool(trim)
     audio_args: list[str] = []
     if meta['has_audio']:
         audio_args = [
@@ -988,46 +1059,17 @@ def process_video_propainter(
         ]
     out_tmp = str(Path(output_path).with_suffix('.part.mp4'))
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    enc_cmd = [
-        ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-y',
-        '-f', 'rawvideo', '-pix_fmt', 'rgb24',
-        '-s', f'{fw}x{fh}', '-r', meta['fps_rational'], '-i', '-',
-        *([*trim, '-i', video_path] if meta['has_audio'] else []),
-        '-map_metadata', '-1',
-        *enc_flags, '-pix_fmt', 'yuv420p',
-        *audio_args,
-        '-movflags', '+faststart',
-        out_tmp,
-    ]
-
     frame_bytes = fw * fh * 3
     n_expected = max(1, len(group_results[0]['pred']))
-    dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
-    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
-    idx = 0
-    try:
-        assert dec.stdout is not None and enc.stdin is not None
-        while True:
-            buf = dec.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                break
-            frame = np.frombuffer(buf, dtype=np.uint8).reshape((fh, fw, 3)).copy()
-            for gr in group_results:
-                if idx < len(gr['pred']) and np.any(gr['masks'][idx]):
-                    frame = blend_roi_into_frame(frame, gr['pred'][idx], gr['masks'][idx], gr['roi'])
-            enc.stdin.write(frame.tobytes())
-            idx += 1
-            if idx % 30 == 0:
-                emit('Đang ghép vùng sạch vào khung gốc & xuất MP4', min(99.0, 84.0 + 15.0 * idx / n_expected))
-    finally:
-        if dec.stdout:
-            dec.stdout.close()
-        if enc.stdin:
-            enc.stdin.close()
-        dec.wait()
-        _, enc_err = enc.communicate()
 
-    if enc.returncode != 0 or not os.path.isfile(out_tmp):
+    enc_rc, enc_err, idx = _run_blend_export(enc_flags, low_prio=(enc_flags[1] == 'libx264'))
+    if (enc_rc != 0 or not os.path.isfile(out_tmp)) and enc_flags[1] != 'libx264':
+        _ENC_CACHE.pop(ffmpeg_bin, None)
+        Path(out_tmp).unlink(missing_ok=True)
+        emit('GPU NVENC đang đầy phiên mã hóa — tạm xuất MP4 bằng CPU…', 85.0)
+        enc_rc, enc_err, idx = _run_blend_export(['-c:v', 'libx264', '-crf', '17', '-preset', 'fast'], low_prio=True)
+
+    if enc_rc != 0 or not os.path.isfile(out_tmp):
         err_txt = (enc_err or b'').decode('utf-8', 'replace').strip()
         raise RuntimeError(f'Lỗi xuất video MP4: {err_txt[:300]}')
 

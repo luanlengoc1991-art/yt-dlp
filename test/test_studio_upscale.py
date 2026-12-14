@@ -211,7 +211,7 @@ class TestUpscaleGeometryAndSchedule(unittest.TestCase):
 
             enc = uw.pick_h264_encoder('ffmpeg', preset='4k')
             # Must default to universal H.264 (avc1) Smart AQ so Zalo PC / Windows / iOS / Android play 100% natively
-            self.assertIn(enc[1], ('h264_nvenc', 'h264_videotoolbox', 'libx264'))
+            self.assertIn(enc[1], ('h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_videotoolbox', 'libx264'))
 
             import json
             import subprocess

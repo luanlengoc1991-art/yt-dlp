@@ -25,6 +25,7 @@ from pathlib import Path
 import manager
 
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+BELOW_NORMAL_PRIORITY = getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0x00004000) if os.name == 'nt' else 0
 
 if sys.platform == 'darwin':
     APP_DATA_DIR = Path.home() / 'Library' / 'Application Support' / 'yt-dlp-studio'
@@ -225,6 +226,17 @@ def _candidate_pythons(ai_dir: Path) -> list[Path]:
     return cands
 
 
+def _venv_has_cuda_torch(py_exe: Path) -> bool:
+    """Kiểm tra nhanh môi trường Python có bản PyTorch biên dịch kèm nhân CUDA GPU hay chỉ là bản CPU-only."""
+    for sp in _venv_site_packages(py_exe):
+        lib_dir = sp / 'torch' / 'lib'
+        if lib_dir.is_dir():
+            for cuda_lib in ('torch_cuda.dll', 'libtorch_cuda.so', 'torch_cuda_cpp.dll'):
+                if (lib_dir / cuda_lib).is_file():
+                    return True
+    return False
+
+
 def discover_ai_python(ai_dir: Path | None = None) -> dict | None:
     target_dir = ai_dir or AI_DIR
     now = time.monotonic()
@@ -232,15 +244,25 @@ def discover_ai_python(ai_dir: Path | None = None) -> dict | None:
         return _runtime_cache['info']
 
     dev, gpu_name = _detect_gpu_label()
+    cands = [c for c in _candidate_pythons(target_dir) if _quick_has_ai_packages(c)]
     found_info = None
-    for cand in _candidate_pythons(target_dir):
-        if _quick_has_ai_packages(cand):
-            found_info = {
-                'python': str(cand),
-                'device': dev,
-                'gpu_name': gpu_name,
-            }
-            break
+    if dev == 'cuda':
+        for cand in cands:
+            if _venv_has_cuda_torch(cand):
+                found_info = {
+                    'python': str(cand),
+                    'device': 'cuda',
+                    'gpu_name': gpu_name,
+                }
+                break
+    if found_info is None and cands:
+        eff_dev = dev if dev == 'mps' else 'cpu'
+        eff_name = gpu_name if eff_dev == 'mps' else 'CPU'
+        found_info = {
+            'python': str(cands[0]),
+            'device': eff_dev,
+            'gpu_name': eff_name,
+        }
 
     if target_dir == AI_DIR:
         _runtime_cache['checked_at'] = now
@@ -701,7 +723,7 @@ def run_upscale_job(
 
             if is_slim:
                 out_path = build_upscale_output_path(video_path, 'slim', fps_tag='', output_dir=output_dir)
-                update_job_fn(job, status='processing', percent=2, stage='Đang nén nhẹ H.265 Smart AQ (giữ nét & FPS gốc)…')
+                update_job_fn(job, status='processing', percent=2, stage='Đang nén nhẹ GPU Smart H.264 AQ (giữ nét & FPS gốc)…')
                 res_slim = slim_video_direct(
                     video_path,
                     out_path,
@@ -713,7 +735,7 @@ def run_upscale_job(
                     update_job_fn(job, status='cancelled', stage=None)
                     return None
                 if not res_slim.get('ok') or not out_path.is_file():
-                    update_job_fn(job, status='error', error='Không nén nhẹ được video bằng FFmpeg H.265', stage=None)
+                    update_job_fn(job, status='error', error='Không nén nhẹ được video bằng FFmpeg Smart H.264', stage=None)
                     return None
                 job.setdefault('_files', {})[uuid.uuid4().hex[:8]] = str(out_path)
                 if finalize_done:
@@ -814,13 +836,23 @@ def run_upscale_job(
 _SLIM_ENC_CACHE: dict[str, list[str]] = {}
 
 
+def _stdlib_cpu_h264_encoder(maxrate_kbps: int, cq: int = 24) -> list[str]:
+    mr = f'{max(500, int(maxrate_kbps))}k'
+    bs = f'{max(1000, int(maxrate_kbps) * 2)}k'
+    cq_s = str(int(cq))
+    return [
+        '-c:v', 'libx264', '-crf', cq_s, '-maxrate', mr, '-bufsize', bs,
+        '-preset', 'faster', '-profile:v', 'high', '-tag:v', 'avc1',
+    ]
+
+
 def _pick_stdlib_h264_encoder(ffmpeg_bin: str, maxrate_kbps: int, cq: int = 24) -> list[str]:
     mr = f'{max(500, int(maxrate_kbps))}k'
     bs = f'{max(1000, int(maxrate_kbps) * 2)}k'
     cq_s = str(int(cq))
-    key = f'h264_aq_v3|{ffmpeg_bin}|{cq_s}|{mr}'
+    key = f'h264_aq_v4|{ffmpeg_bin}|{cq_s}|{mr}'
     if key in _SLIM_ENC_CACHE:
-        return _SLIM_ENC_CACHE[key]
+        return list(_SLIM_ENC_CACHE[key])
     candidates = [
         [
             '-c:v', 'h264_nvenc', '-preset', 'p7', '-tune', 'hq', '-multipass', 'fullres',
@@ -829,9 +861,18 @@ def _pick_stdlib_h264_encoder(ffmpeg_bin: str, maxrate_kbps: int, cq: int = 24) 
             '-bf', '2', '-g', '120', '-profile:v', 'high', '-tag:v', 'avc1',
         ],
         [
-            '-c:v', 'h264_nvenc', '-preset', 'p6', '-rc', 'vbr', '-cq', cq_s,
+            '-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', cq_s,
             '-maxrate', mr, '-bufsize', bs, '-spatial-aq', '1',
             '-bf', '2', '-g', '120', '-profile:v', 'high', '-tag:v', 'avc1',
+        ],
+        [
+            '-c:v', 'h264_qsv', '-preset', 'veryslow', '-global_quality', cq_s,
+            '-maxrate', mr, '-bufsize', bs, '-profile:v', 'high', '-tag:v', 'avc1',
+        ],
+        [
+            '-c:v', 'h264_amf', '-quality', 'quality', '-rc', 'vbr_peak',
+            '-qp_i', cq_s, '-qp_p', cq_s, '-maxrate', mr, '-bufsize', bs,
+            '-profile:v', 'high', '-tag:v', 'avc1',
         ],
         [
             '-c:v', 'h264_videotoolbox', '-q:v', '66',
@@ -849,16 +890,95 @@ def _pick_stdlib_h264_encoder(ffmpeg_bin: str, maxrate_kbps: int, cq: int = 24) 
         )
         if r.returncode == 0:
             _SLIM_ENC_CACHE[key] = enc
-            return enc
-    fb = [
-        '-c:v', 'libx264', '-crf', cq_s, '-maxrate', mr, '-bufsize', bs,
-        '-preset', 'faster', '-profile:v', 'high', '-tag:v', 'avc1',
-    ]
-    _SLIM_ENC_CACHE[key] = fb
-    return fb
+            return list(enc)
+    # Tuyệt đối KHÔNG cache cứng libx264 vào _SLIM_ENC_CACHE: nếu GPU chỉ đang tạm đầy VRAM/phiên NVENC,
+    # lượt kế tiếp khi GPU rảnh sẽ lập tức quay lại chạy 100% bằng GPU!
+    return _stdlib_cpu_h264_encoder(maxrate_kbps, cq=cq)
 
 
 _pick_stdlib_hevc_encoder = _pick_stdlib_h264_encoder
+
+
+def build_gpu_transcode_attempts(
+    ffmpeg_bin: str,
+    video_path: Path,
+    tmp_out: Path,
+    enc_opts: list[str],
+    cpu_enc_opts: list[str],
+    audio_args: list[str],
+    has_audio: bool,
+    even_dims: bool = True,
+    is_high_bitdepth: bool = False,
+) -> list[dict]:
+    """Xây dựng chuỗi thử nghiệm Render 100% GPU-First -> Chỉ khi GPU đầy mới lùi sang CPU:
+    1) Zero-Copy GPU (NVDEC cuda -> NVENC cuda thẳng trong VRAM, giảm ~91% CPU giải mã 4K AV1/VP9/HEVC).
+    2) Hybrid GPU (-hwaccel cuda/auto + bộ mã hóa phần cứng NVENC / QSV / AMF / VideoToolbox).
+    3) CPU Fallback (libx264 chạy ở BELOW_NORMAL_PRIORITY_CLASS) — CHỈ kích hoạt khi GPU thật sự đầy 100%."""
+    map_args = ['-map', '0:v:0', *(['-map', '0:a:0?'] if has_audio else []), '-map_metadata', '-1']
+    vf_args = [] if even_dims else ['-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']
+    enc_name = enc_opts[1] if len(enc_opts) > 1 else 'libx264'
+
+    if enc_opts == ['-c:v', 'copy']:
+        return [{
+            'mode': 'stream_copy',
+            'encoder': 'copy',
+            'low_priority': False,
+            'cmd': [
+                ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+                '-i', str(video_path), *map_args, *enc_opts, *audio_args,
+                '-movflags', '+faststart', '-y', str(tmp_out),
+            ],
+        }]
+
+    attempts: list[dict] = []
+    if enc_name == 'h264_nvenc':
+        if even_dims and not is_high_bitdepth:
+            attempts.append({
+                'mode': 'gpu_zero_copy',
+                'encoder': 'h264_nvenc',
+                'low_priority': False,
+                'cmd': [
+                    ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+                    '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda',
+                    '-i', str(video_path), *map_args, *enc_opts, *audio_args,
+                    '-movflags', '+faststart', '-y', str(tmp_out),
+                ],
+            })
+        attempts.append({
+            'mode': 'gpu_hybrid',
+            'encoder': 'h264_nvenc',
+            'low_priority': False,
+            'cmd': [
+                ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+                '-hwaccel', 'cuda',
+                '-i', str(video_path), *map_args, *vf_args, *enc_opts, '-pix_fmt', 'yuv420p', *audio_args,
+                '-movflags', '+faststart', '-y', str(tmp_out),
+            ],
+        })
+    elif enc_name != 'libx264':
+        attempts.append({
+            'mode': 'gpu_hybrid',
+            'encoder': enc_name,
+            'low_priority': False,
+            'cmd': [
+                ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+                '-hwaccel', 'auto',
+                '-i', str(video_path), *map_args, *vf_args, *enc_opts, '-pix_fmt', 'yuv420p', *audio_args,
+                '-movflags', '+faststart', '-y', str(tmp_out),
+            ],
+        })
+
+    attempts.append({
+        'mode': 'cpu_fallback',
+        'encoder': 'libx264',
+        'low_priority': True,
+        'cmd': [
+            ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
+            '-i', str(video_path), *map_args, *vf_args, *cpu_enc_opts, '-pix_fmt', 'yuv420p', *audio_args,
+            '-movflags', '+faststart', '-y', str(tmp_out),
+        ],
+    })
+    return attempts
 
 
 def slim_video_direct(
@@ -948,45 +1068,64 @@ def slim_video_direct(
         audio_args = ['-c:a', 'copy']
     else:
         audio_args = ['-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '128k', '-ar', '48000']
-    vf_args = ['-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2'] if (w % 2 or h % 2) else []
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = output_path.with_name(f'.{output_path.stem}.{os.getpid()}.slim.mp4')
     tmp_out.unlink(missing_ok=True)
 
     # Nếu luồng hình ảnh đã là H.264 yuv420p sạch và bitrate đã nhẹ, chỉ cần đổi âm thanh HE-AAC/Opus -> AAC-LC (-c:v copy, 0.2s, 0% phình MB!)
+    maxrate_kbps = round(cap_mbps * 1000)
     if is_clean_h264 and needs_compat_fix and not force_slim and 0 < actual_mbps <= base_mbps * 1.15:
         enc_opts = ['-c:v', 'copy']
-        vf_args = []
     else:
-        enc_opts = _pick_stdlib_h264_encoder(ffmpeg_bin, round(cap_mbps * 1000), cq=cq_val)
-    pix_args = [] if enc_opts == ['-c:v', 'copy'] else ['-pix_fmt', 'yuv420p']
-    cmd = [
-        ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
-        '-i', str(video_path), '-map', '0:v:0', *(['-map', '0:a:0?'] if ast else []),
-        '-map_metadata', '-1',
-        *vf_args, *enc_opts, *pix_args, *audio_args, '-movflags', '+faststart', '-y', str(tmp_out),
-    ]
-    with subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding='utf-8', errors='replace', creationflags=NO_WINDOW,
-    ) as proc:
-        last_t = 0.0
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            if cancel_check and cancel_check():
-                proc.terminate()
-                tmp_out.unlink(missing_ok=True)
-                return {'ok': False, 'cancelled': True}
-            if progress_cb and line.startswith('out_time_us='):
-                with contextlib.suppress(ValueError):
-                    us = int(line.split('=', 1)[1].strip())
-                    now = time.monotonic()
-                    if dur > 0 and now - last_t >= 0.25:
-                        last_t = now
-                        pct = min(99.0, max(2.0, (us / 1_000_000.0) / dur * 96.0 + 2.0))
-                        progress_cb(f'Đang chuẩn hoá & nén nhẹ MP4 chuẩn Zalo ({enc_opts[1]})…', pct)
-        rc = proc.wait(timeout=180)
+        enc_opts = _pick_stdlib_h264_encoder(ffmpeg_bin, maxrate_kbps, cq=cq_val)
+    cpu_enc_opts = _stdlib_cpu_h264_encoder(maxrate_kbps, cq=cq_val)
+    attempts = build_gpu_transcode_attempts(
+        ffmpeg_bin=ffmpeg_bin,
+        video_path=video_path,
+        tmp_out=tmp_out,
+        enc_opts=enc_opts,
+        cpu_enc_opts=cpu_enc_opts,
+        audio_args=audio_args,
+        has_audio=bool(ast),
+        even_dims=(w % 2 == 0 and h % 2 == 0),
+        is_high_bitdepth=('10' in pix_fmt or '12' in pix_fmt),
+    )
+
+    rc = 1
+    used_encoder = enc_opts[1]
+    for att_idx, att in enumerate(attempts):
+        tmp_out.unlink(missing_ok=True)
+        used_encoder = att['encoder']
+        flags = NO_WINDOW | (BELOW_NORMAL_PRIORITY if att['low_priority'] else 0)
+        if att['mode'] == 'cpu_fallback' and att_idx > 0:
+            _SLIM_ENC_CACHE.clear()
+            if progress_cb:
+                progress_cb('GPU đang đầy 100% VRAM/phiên — tạm chuyển sang CPU cho lượt này…', 2.5)
+        with subprocess.Popen(
+            att['cmd'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding='utf-8', errors='replace', creationflags=flags,
+        ) as proc:
+            last_t = 0.0
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if cancel_check and cancel_check():
+                    proc.terminate()
+                    tmp_out.unlink(missing_ok=True)
+                    return {'ok': False, 'cancelled': True}
+                if progress_cb and line.startswith('out_time_us='):
+                    with contextlib.suppress(ValueError):
+                        us = int(line.split('=', 1)[1].strip())
+                        now = time.monotonic()
+                        if dur > 0 and now - last_t >= 0.25:
+                            last_t = now
+                            pct = min(99.0, max(2.0, (us / 1_000_000.0) / dur * 96.0 + 2.0))
+                            lbl = 'GPU Zero-Copy' if att['mode'] == 'gpu_zero_copy' else used_encoder
+                            progress_cb(f'Đang chuẩn hoá & nén nhẹ MP4 chuẩn Zalo ({lbl})…', pct)
+            rc = proc.wait(timeout=240)
+        if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+            break
+
     if rc != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
         tmp_out.unlink(missing_ok=True)
         return {'ok': False, 'skipped': True}
@@ -1008,5 +1147,5 @@ def slim_video_direct(
         'orig_bytes': orig_bytes,
         'out_bytes': new_bytes,
         'saved_pct': saved_pct,
-        'encoder': enc_opts[1],
+        'encoder': used_encoder,
     }
