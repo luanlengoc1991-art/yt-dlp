@@ -530,6 +530,19 @@ def generate_mask_preview(video_path: Path, timestamp: float, boxes: list[dict])
 
 
 # ---------------------------------------------------------------- Chạy Job Xóa Logo AI
+def _kill_proc_tree(proc: subprocess.Popen | None):
+    if not proc or proc.poll() is not None:
+        return
+    if os.name == 'nt':
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                capture_output=True, timeout=5, creationflags=NO_WINDOW,
+            )
+    with contextlib.suppress(Exception):
+        proc.terminate()
+
+
 def run_inpaint_job(
     job: dict,
     video_path: Path,
@@ -541,68 +554,75 @@ def run_inpaint_job(
     """Chạy tiến trình xóa logo ProPainter, cập nhật tiến độ trực tiếp vào hệ thống job của Studio."""
     proc = None
     try:
-        update_job_fn(job, status='processing', percent=1, stage='Đang kiểm tra AI Engine (ProPainter)…')
-        rt = ensure_ai_engine(
-            progress_cb=lambda stg, pct: update_job_fn(job, status='processing', stage=stg, percent=min(20, pct * 0.2)),
-        )
-        p_dir, w_dir = propainter_paths(AI_DIR)
-        is_preview = bool(preview_duration and preview_duration > 0)
-        if is_preview:
-            CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            out_path = CACHE_DIR / 'previews' / f'preview_{job["id"]}.mp4'
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-        else:
-            out_path = build_output_path(video_path)
+        if _gpu_upscale_lock.locked():
+            update_job_fn(job, status='processing', stage='Đang chờ lượt GPU…')
 
-        with tempfile.TemporaryDirectory() as tmp:
-            spec_path = Path(tmp) / 'run_spec.json'
-            spec_path.write_text(json.dumps({
-                'video_path': str(video_path),
-                'output_path': str(out_path),
-                'boxes': boxes,
-                'propainter_dir': str(p_dir),
-                'weights_dir': str(w_dir),
-                'ffmpeg': shutil.which('ffmpeg') or 'ffmpeg',
-                'ffprobe': shutil.which('ffprobe') or 'ffprobe',
-                'start_sec': preview_start if is_preview else None,
-                'duration_sec': preview_duration if is_preview else None,
-                'device': 'auto',
-                'fp16': True,
-            }, ensure_ascii=False), encoding='utf-8')
-
-            cmd = [rt['python'], str(worker_script_path()), '--mode', 'run-video', '--spec', str(spec_path)]
-            env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding='utf-8', errors='replace', env=env, creationflags=NO_WINDOW,
+        with _gpu_upscale_lock:
+            if job.get('cancel'):
+                update_job_fn(job, status='cancelled', stage=None)
+                return
+            update_job_fn(job, status='processing', percent=1, stage='Đang kiểm tra AI Engine (ProPainter)…')
+            rt = ensure_ai_engine(
+                progress_cb=lambda stg, pct: update_job_fn(job, status='processing', stage=stg, percent=min(20, pct * 0.2)),
             )
-            tail_lines: list[str] = []
-            result_meta = None
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                if job.get('cancel'):
-                    proc.terminate()
-                    update_job_fn(job, status='cancelled', stage=None)
-                    return
-                line = raw_line.strip()
-                if not line:
-                    continue
-                if line.startswith('STUDIO_PROGRESS:'):
-                    with contextlib.suppress(ValueError):
-                        ev = json.loads(line.removeprefix('STUDIO_PROGRESS:'))
-                        fields = {'status': 'processing'}
-                        if ev.get('stage'):
-                            fields['stage'] = ev['stage']
-                        if ev.get('percent') is not None:
-                            fields['percent'] = ev['percent']
-                        if ev.get('result'):
-                            result_meta = ev['result']
-                        update_job_fn(job, **fields)
-                else:
-                    tail_lines.append(line)
-                    if len(tail_lines) > 25:
-                        tail_lines.pop(0)
-            proc.wait()
+            p_dir, w_dir = propainter_paths(AI_DIR)
+            is_preview = bool(preview_duration and preview_duration > 0)
+            if is_preview:
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                out_path = CACHE_DIR / 'previews' / f'preview_{job["id"]}.mp4'
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                out_path = build_output_path(video_path)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                spec_path = Path(tmp) / 'run_spec.json'
+                spec_path.write_text(json.dumps({
+                    'video_path': str(video_path),
+                    'output_path': str(out_path),
+                    'boxes': boxes,
+                    'propainter_dir': str(p_dir),
+                    'weights_dir': str(w_dir),
+                    'ffmpeg': shutil.which('ffmpeg') or 'ffmpeg',
+                    'ffprobe': shutil.which('ffprobe') or 'ffprobe',
+                    'start_sec': preview_start if is_preview else None,
+                    'duration_sec': preview_duration if is_preview else None,
+                    'device': 'auto',
+                    'fp16': True,
+                }, ensure_ascii=False), encoding='utf-8')
+
+                cmd = [rt['python'], str(worker_script_path()), '--mode', 'run-video', '--spec', str(spec_path)]
+                env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding='utf-8', errors='replace', env=env, creationflags=NO_WINDOW,
+                )
+                tail_lines: list[str] = []
+                result_meta = None
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    if job.get('cancel'):
+                        _kill_proc_tree(proc)
+                        update_job_fn(job, status='cancelled', stage=None)
+                        return
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if line.startswith('STUDIO_PROGRESS:'):
+                        with contextlib.suppress(ValueError):
+                            ev = json.loads(line.removeprefix('STUDIO_PROGRESS:'))
+                            fields = {'status': 'processing'}
+                            if ev.get('stage'):
+                                fields['stage'] = ev['stage']
+                            if ev.get('percent') is not None:
+                                fields['percent'] = ev['percent']
+                            if ev.get('result'):
+                                result_meta = ev['result']
+                            update_job_fn(job, **fields)
+                    else:
+                        tail_lines.append(line)
+                        if len(tail_lines) > 25:
+                            tail_lines.pop(0)
+                proc.wait()
 
         if job.get('cancel'):
             update_job_fn(job, status='cancelled', stage=None)
@@ -626,9 +646,7 @@ def run_inpaint_job(
             done_fields['preview_file'] = out_path.name
         update_job_fn(job, **done_fields)
     except Exception as e:
-        if proc and proc.poll() is None:
-            with contextlib.suppress(Exception):
-                proc.terminate()
+        _kill_proc_tree(proc)
         update_job_fn(job, status='cancelled' if job.get('cancel') else 'error', error=str(e)[:500], stage=None)
 
 
@@ -826,9 +844,7 @@ def run_upscale_job(
             update_job_fn(job, filepath=str(out_path), upscale_result=result_meta)
         return out_path
     except Exception as e:
-        if proc and proc.poll() is None:
-            with contextlib.suppress(Exception):
-                proc.terminate()
+        _kill_proc_tree(proc)
         update_job_fn(job, status='cancelled' if job.get('cancel') else 'error', error=str(e)[:500], stage=None)
         return None
 
