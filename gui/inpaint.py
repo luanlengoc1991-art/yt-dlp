@@ -496,7 +496,7 @@ def generate_mask_preview(video_path: Path, timestamp: float, boxes: list[dict])
         rt = ensure_ai_engine()
     frame_png = extract_frame_cached(video_path, timestamp)
     boxes_norm = json.dumps(boxes, sort_keys=True)
-    cache_key = hashlib.sha1(f'v198|{frame_png}|{timestamp:.2f}|{boxes_norm}'.encode()).hexdigest()
+    cache_key = hashlib.sha1(f'v199|{frame_png}|{timestamp:.2f}|{boxes_norm}'.encode()).hexdigest()
     cache_json = CACHE_DIR / 'masks' / f'{cache_key}.json'
     if cache_json.is_file():
         with contextlib.suppress(Exception):

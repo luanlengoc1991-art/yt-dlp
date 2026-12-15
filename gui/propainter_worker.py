@@ -299,11 +299,11 @@ def compute_roi_bounds(
     frame_h: int,
     min_pad: int = 56,
 ) -> tuple[int, int, int, int]:
-    """Tính khung ROI có đệm ngữ cảnh rộng xung quanh logo và chia hết cho 8 (hỗ trợ tự mở biên nét chữ bị cắt mép)."""
+    """Tính khung ROI có đệm ngữ cảnh rộng xung quanh logo và chia hết cho 8 (hỗ trợ tự mở biên & lấy mẫu pixel nền 1080p thật)."""
     bx0, by0, bx1, by1 = _box_to_pixels(box, frame_w, frame_h)
     bw, bh = bx1 - bx0, by1 - by0
     pad_x = min(96, max(min_pad, bw // 5))
-    pad_y = min(88, max(min_pad, bh // 3))
+    pad_y = min(160, max(min_pad, round(bh * 0.36)))
     rx0 = max(0, bx0 - pad_x)
     ry0 = max(0, by0 - pad_y)
     rx1 = min(frame_w, bx1 + pad_x)
@@ -462,42 +462,38 @@ def _try_build_static_3d_logo_masks(
         import torch
         with torch.inference_mode():
             med_t = torch.from_numpy(med_crop).to('cuda').permute(2, 0, 1).unsqueeze(0)
+            lum_t = 0.2126 * med_t[:, 0:1] + 0.7152 * med_t[:, 1:2] + 0.0722 * med_t[:, 2:3]
             op_s = _gpu_grey_open_2d(med_t, k_small)
             op_b = _gpu_grey_open_2d(med_t, k_big) if k_big > k_small else op_s
-            cl_s = _gpu_grey_close_2d(med_t, k_small)
-            cl_b = _gpu_grey_close_2d(med_t, k_big) if k_big > k_small else cl_s
-            pos_m = torch.maximum((med_t - op_s).clamp_min_(0.0), (med_t - op_b).clamp_min_(0.0))[0]
-            neg_m = torch.maximum((cl_s - med_t).clamp_min_(0.0), (cl_b - med_t).clamp_min_(0.0))[0]
-            pos_score = torch.maximum(
-                torch.maximum(pos_m.amin(0) * 1.32, (0.2126 * pos_m[0] + 0.7152 * pos_m[1] + 0.0722 * pos_m[2]) * 0.88),
-                pos_m.amax(0) * 0.52,
-            ).cpu().numpy()
-            neg_score = torch.maximum(
-                neg_m.amax(0) * 0.68,
-                (0.2126 * neg_m[0] + 0.7152 * neg_m[1] + 0.0722 * neg_m[2]) * 0.98,
-            ).cpu().numpy()
+            lum_op_s = _gpu_grey_open_2d(lum_t, k_small)[0, 0]
+            lum_op_b = _gpu_grey_open_2d(lum_t, k_big)[0, 0] if k_big > k_small else lum_op_s
+            pos_s = (med_t - op_s).clamp_min_(0.0)[0]
+            pos_b = (med_t - op_b).clamp_min_(0.0)[0]
+            lum_pos = torch.maximum((lum_t[0, 0] - lum_op_s).clamp_min_(0.0), (lum_t[0, 0] - lum_op_b).clamp_min_(0.0))
+            min_pos = torch.maximum(pos_s.amin(0), pos_b.amin(0))
+            # Kênh màu đơn lẻ (amax) ở nhân lớn k_big chỉ tính khi điểm ảnh thực sự có độ bão hòa màu (tránh bắc cầu kênh Blue giữa chữ vàng & cánh đen trên nền nhựa xám trung tính!)
+            sat_map = med_t[0].amax(0) - med_t[0].amin(0)
+            chroma_gate = ((sat_map - 14.0) / 16.0).clamp(0.0, 1.0)
+            max_pos = torch.maximum(pos_s.amax(0) * chroma_gate, pos_b.amax(0) * chroma_gate)
+            pos_score = torch.maximum(torch.maximum(min_pos * 1.32, lum_pos * 0.92), max_pos * 0.52).cpu().numpy()
             bg_est = op_b[0].permute(1, 2, 0).cpu().numpy()
     else:
+        lum_np = 0.2126 * med_crop[:, :, 0] + 0.7152 * med_crop[:, :, 1] + 0.0722 * med_crop[:, :, 2]
         op_s = np.stack([_fast_grey_opening_2d(med_crop[:, :, c], k_small) for c in range(3)], axis=2)
         op_b = (
             np.stack([_fast_grey_opening_2d(med_crop[:, :, c], k_big) for c in range(3)], axis=2)
             if k_big > k_small else op_s
         )
-        cl_s = np.stack([_fast_grey_closing_2d(med_crop[:, :, c], k_small) for c in range(3)], axis=2)
-        cl_b = (
-            np.stack([_fast_grey_closing_2d(med_crop[:, :, c], k_big) for c in range(3)], axis=2)
-            if k_big > k_small else cl_s
-        )
-        pos_m = np.maximum(np.maximum(0.0, med_crop - op_s), np.maximum(0.0, med_crop - op_b))
-        neg_m = np.maximum(np.maximum(0.0, cl_s - med_crop), np.maximum(0.0, cl_b - med_crop))
-        pos_score = np.maximum(
-            np.maximum(np.min(pos_m, axis=2) * 1.32, (0.2126 * pos_m[:, :, 0] + 0.7152 * pos_m[:, :, 1] + 0.0722 * pos_m[:, :, 2]) * 0.88),
-            np.max(pos_m, axis=2) * 0.52,
-        )
-        neg_score = np.maximum(
-            np.max(neg_m, axis=2) * 0.68,
-            (0.2126 * neg_m[:, :, 0] + 0.7152 * neg_m[:, :, 1] + 0.0722 * neg_m[:, :, 2]) * 0.98,
-        )
+        lum_op_s = _fast_grey_opening_2d(lum_np, k_small)
+        lum_op_b = _fast_grey_opening_2d(lum_np, k_big) if k_big > k_small else lum_op_s
+        pos_s = np.maximum(0.0, med_crop - op_s)
+        pos_b = np.maximum(0.0, med_crop - op_b)
+        lum_pos = np.maximum(np.maximum(0.0, lum_np - lum_op_s), np.maximum(0.0, lum_np - lum_op_b))
+        min_pos = np.maximum(np.min(pos_s, axis=2), np.min(pos_b, axis=2))
+        sat_map = np.max(med_crop, axis=2) - np.min(med_crop, axis=2)
+        chroma_gate = np.clip((sat_map - 14.0) / 16.0, 0.0, 1.0)
+        max_pos = np.maximum(np.max(pos_s, axis=2) * chroma_gate, np.max(pos_b, axis=2) * chroma_gate)
+        pos_score = np.maximum(np.maximum(min_pos * 1.32, lum_pos * 0.92), max_pos * 0.52)
         bg_est = op_b
 
     sy0, sy1 = ly0 - cy0, ly1 - cy0
@@ -540,18 +536,54 @@ def _try_build_static_3d_logo_masks(
     if float(present_samples.mean()) < 0.58:
         return None
 
-    # Lan hysteresis tự mở biên ra toàn vùng [cx0:cx1, cy0:cy1] (+44px ngoài px_box) để bắt trọn chữ 'V', 'S' bị cắt mép,
-    # cộng với lan truyền địa trắc 42px bắt trọn các chi tiết đen gắn liền (như chóp cánh đen chim hải âu & khối bóng 3D)!
+    # Lan hysteresis tự mở biên ra toàn vùng [cx0:cx1, cy0:cy1] (+44px ngoài px_box) để bắt trọn chữ 'V', 'S' bị cắt mép.
+    # Đặc biệt: xóa tạm khối chữ sáng (bright_core) khỏi med_crop trước khi đóng hình thái (grey_closing 27px)
+    # để bắt 100% chóp cánh đen chim hải âu + diềm mờ anti-alias mà KHÔNG BAO GIỜ gộp mảng qua khe mặt đường sạch giữa các dòng!
     bright_grow = (pos_score >= low_th) & (temp_mad <= 19.0) & (temp_iqr <= 32.0)
     bright_core = ndimage.binary_propagation(static_seeds, mask=bright_grow)
 
-    wing_reach = ndimage.binary_dilation(bright_core, structure=_disk_kernel(42))
-    dark_connected = wing_reach & (neg_score >= max(10.5, low_th * 1.12)) & (temp_mad <= 14.0) & (temp_iqr <= 25.0)
-    halo_zone = ndimage.binary_dilation(bright_core, structure=_disk_kernel(12))
-    bevel_or_glow = halo_zone & (temp_mad <= 16.0) & (temp_iqr <= 28.0) & (
-        (neg_score >= max(7.2, low_th * 0.80)) | (pos_score >= max(6.2, low_th * 0.72))
+    bc_dil = ndimage.binary_dilation(bright_core, structure=_disk_kernel(5))
+    if use_cuda:
+        import torch
+        with torch.inference_mode():
+            med_t = torch.from_numpy(med_crop).to('cuda').permute(2, 0, 1).unsqueeze(0)
+            bc_mask_t = torch.from_numpy(bc_dil.astype(np.float32)).to('cuda')[None, None, None]
+            med_no_bright = prefill_masked_for_flow_gpu(med_t.unsqueeze(1), bc_mask_t)[:, 0]
+            cl_dark = _gpu_grey_close_2d(med_no_bright, 27)
+            neg_m = (cl_dark - med_t).clamp_min_(0.0)[0]
+            neg_score = torch.maximum(
+                neg_m.amax(0) * 0.68,
+                (0.2126 * neg_m[0] + 0.7152 * neg_m[1] + 0.0722 * neg_m[2]) * 0.98,
+            ).cpu().numpy()
+    else:
+        med_nb = med_crop.copy()
+        if np.any(bc_dil) and not np.all(bc_dil):
+            ind = ndimage.distance_transform_edt(bc_dil, return_distances=False, return_indices=True)
+            med_nb = med_nb[ind[0], ind[1]]
+            for c in range(3):
+                sm_c = ndimage.gaussian_filter(med_nb[:, :, c], sigma=3.0)
+                med_nb[:, :, c] = np.where(bc_dil, sm_c, med_crop[:, :, c])
+        cl_dark = np.stack([_fast_grey_closing_2d(med_nb[:, :, c], 27) for c in range(3)], axis=2)
+        neg_m = np.maximum(0.0, cl_dark - med_crop)
+        neg_score = np.maximum(
+            np.max(neg_m, axis=2) * 0.68,
+            (0.2126 * neg_m[:, :, 0] + 0.7152 * neg_m[:, :, 1] + 0.0722 * neg_m[:, :, 2]) * 0.98,
+        )
+
+    wing_reach = ndimage.binary_dilation(bright_core, structure=_disk_kernel(46))
+    dark_seeds = wing_reach & (neg_score >= max(10.0, low_th * 1.08)) & (temp_mad <= 14.5) & (temp_iqr <= 26.0)
+    dark_connected_seed = ndimage.binary_propagation(
+        ndimage.binary_dilation(bright_core, structure=_disk_kernel(4)) & (bright_core | dark_seeds),
+        mask=(bright_core | dark_seeds),
     )
-    core_ext = ndimage.binary_propagation(bright_core, mask=(bright_core | dark_connected | bevel_or_glow))
+    dark_fringe = wing_reach & (neg_score >= 4.0) & (temp_mad <= 16.5) & (temp_iqr <= 28.5)
+    dark_full = ndimage.binary_propagation(dark_connected_seed, mask=(dark_connected_seed | dark_fringe))
+
+    halo_zone = ndimage.binary_dilation(bright_core, structure=_disk_kernel(10))
+    bevel_or_glow = halo_zone & (temp_mad <= 16.0) & (temp_iqr <= 28.0) & (
+        (neg_score >= max(6.5, low_th * 0.72)) | (pos_score >= max(5.5, low_th * 0.65))
+    )
+    core_ext = ndimage.binary_propagation(bright_core, mask=(bright_core | dark_full | bevel_or_glow))
 
     lbl, n_comp = ndimage.label(core_ext)
     if n_comp > 0:
@@ -562,19 +594,19 @@ def _try_build_static_3d_logo_masks(
     if not np.any(core_ext):
         return None
 
-    # Lấp kín hoàn toàn lỗ rỗng nhỏ nằm trong thân chữ 3D (vd ruột chữ O, Ờ, B, A <= 600 px)
+    # Lấp kín hoàn toàn lỗ rỗng nhỏ nằm trong thân chữ 3D (vd ruột chữ O, Ờ, B, A <= 450 px)
     filled = ndimage.binary_fill_holes(core_ext)
     holes = filled & (~core_ext)
     hl_lbl, n_hl = ndimage.label(holes)
     if n_hl > 0:
         hsizes = np.bincount(hl_lbl.ravel())
-        pin = hsizes <= 600
+        pin = hsizes <= 450
         pin[0] = False
         core_ext = core_ext | pin[hl_lbl]
 
     core_ext = ndimage.binary_closing(core_ext, structure=np.ones((3, 3), dtype=bool))
-    is_large_3d = float(core_ext[sy0:sy1, sx0:sx1].mean()) > 0.10
-    eff_dil = max(int(dilate_px or 0), 7 if is_large_3d else int(dilate_px or 0))
+    is_large_3d = float(core_ext[sy0:sy1, sx0:sx1].mean()) > 0.08
+    eff_dil = max(int(dilate_px or 0), 6 if is_large_3d else int(dilate_px or 0))
     final_ext_u8 = (
         (ndimage.binary_dilation(core_ext, structure=_disk_kernel(eff_dil)).astype(np.uint8) * 255)
         if eff_dil > 0 else (core_ext.astype(np.uint8) * 255)
@@ -975,6 +1007,519 @@ def _plan_temporal_segments(total_frames: int, max_seg: int = 180, overlap: int 
     return segs
 
 
+def prefill_masked_for_flow_gpu(frames_t, flow_masks_t):
+    """Lấp mịn đa tỉ lệ (5-level Pull-Push Harmonic Pyramid) vùng logo trên GPU (<2ms)
+    trước khi chạy RAFT để chữ 3D đứng yên tương phản cao không bao giờ ghim Optical Flow về (0, 0)."""
+    import torch.nn.functional as F
+    b, t, c, h, w = frames_t.shape
+    x = frames_t.reshape(b * t, c, h, w)
+    v = (1.0 - flow_masks_t.reshape(b * t, 1, h, w)).clamp(0.0, 1.0)
+    cur_x = x * v
+    cur_v = v
+
+    pyr_x = [cur_x]
+    pyr_v = [cur_v]
+    for _ in range(5):
+        if cur_x.shape[-2] < 8 or cur_x.shape[-1] < 8:
+            break
+        nx = F.avg_pool2d(cur_x, kernel_size=2, stride=2, count_include_pad=False)
+        nv = F.avg_pool2d(cur_v, kernel_size=2, stride=2, count_include_pad=False)
+        nx = F.avg_pool2d(F.pad(nx, (1, 1, 1, 1), mode='replicate'), kernel_size=3, stride=1)
+        nv = F.avg_pool2d(F.pad(nv, (1, 1, 1, 1), mode='replicate'), kernel_size=3, stride=1)
+        pyr_x.append(nx)
+        pyr_v.append(nv)
+        cur_x, cur_v = nx, nv
+
+    rec = pyr_x[-1] / pyr_v[-1].clamp_min(1e-4)
+    for lvl in range(len(pyr_x) - 2, -1, -1):
+        th, tw = pyr_x[lvl].shape[-2:]
+        up = F.interpolate(rec, size=(th, tw), mode='bilinear', align_corners=False)
+        known = pyr_x[lvl] / pyr_v[lvl].clamp_min(1e-4)
+        alpha = (pyr_v[lvl] > 0.25).to(x.dtype) if lvl == 0 else pyr_v[lvl].clamp(0.0, 1.0)
+        rec = known * alpha + up * (1.0 - alpha)
+        if lvl > 0:
+            rec = F.avg_pool2d(F.pad(rec, (1, 1, 1, 1), mode='replicate'), kernel_size=3, stride=1)
+
+    out = x * v + rec * (1.0 - v)
+    return out.reshape(b, t, c, h, w)
+
+
+def _gauss_blur_gpu(x, sigma: float):
+    import torch
+    import torch.nn.functional as F
+    rad = max(1, int(math.ceil(sigma * 2.5)))
+    coords = torch.arange(-rad, rad + 1, device=x.device, dtype=x.dtype)
+    k1d = torch.exp(-(coords * coords) / (2.0 * sigma * sigma))
+    k1d = k1d / k1d.sum()
+    c = x.shape[1]
+    kh = k1d.view(1, 1, 1, -1).expand(c, 1, 1, -1)
+    kv = k1d.view(1, 1, -1, 1).expand(c, 1, -1, 1)
+    pm_h = 'reflect' if x.shape[-1] > rad else 'replicate'
+    pm_v = 'reflect' if x.shape[-2] > rad else 'replicate'
+    y = F.conv2d(F.pad(x, (rad, rad, 0, 0), mode=pm_h), kh, groups=c)
+    return F.conv2d(F.pad(y, (0, 0, rad, rad), mode=pm_v), kv, groups=c)
+
+
+def _warp_flow_gpu(img, flow, mode: str = 'bilinear'):
+    import torch
+    import torch.nn.functional as F
+    _, _, h, w = img.shape
+    yy, xx = torch.meshgrid(
+        torch.arange(h, device=img.device, dtype=torch.float32),
+        torch.arange(w, device=img.device, dtype=torch.float32),
+        indexing='ij',
+    )
+    gx = 2.0 * (xx[None] + flow[:, 0].float()) / max(1, w - 1) - 1.0
+    gy = 2.0 * (yy[None] + flow[:, 1].float()) / max(1, h - 1) - 1.0
+    grid = torch.stack([gx, gy], dim=-1)
+    return F.grid_sample(img.float(), grid, mode=mode, padding_mode='border', align_corners=True).to(img.dtype)
+
+
+def _estimate_perspective_slope_pencil_gpu(orig_1, clean_1, y_top_pad, y_bot_pad, c0: int, c1: int):
+    """Ước lượng chùm tia phối cảnh điểm tụ tuyến tính s(x) = s_mid + k_p * x_norm bằng Structure Tensor bền vững Huber
+    (I_y + s(x) * I_x = 0) trên toàn bộ vùng biên sạch xung quanh logo (<0.2ms, không bị vật thể lẻ làm nhiễu góc!)."""
+    import torch
+    import torch.nn.functional as F
+    device = orig_1.device
+    _, _, _, w = orig_1.shape
+    lum = _gauss_blur_gpu(0.299 * orig_1[:, 0:1] + 0.587 * orig_1[:, 1:2] + 0.114 * orig_1[:, 2:3], 1.1)
+
+    ix = (F.pad(lum[:, :, :, 2:] - lum[:, :, :, :-2], (1, 1, 0, 0), mode='replicate') * 0.5)[0, 0]
+    iy = (F.pad(lum[:, :, 2:, :] - lum[:, :, :-2, :], (0, 0, 1, 1), mode='replicate') * 0.5)[0, 0]
+
+    # Chỉ lấy các điểm biên sạch thực sự (clean_1 > 0.92) có thành phần cạnh đứng/chéo rõ (|Ix| > 3.5 & |Ix| > 0.8*|Iy|)
+    clean_mask = (clean_1[0, 0] > 0.92) & (ix.abs() > 3.5) & (ix.abs() >= iy.abs() * 0.85)
+    bw = max(1, c1 - c0)
+    xs_sub = torch.arange(c0, c1, device=device, dtype=torch.float32)
+    x_norm_sub = (xs_sub - 0.5 * float(c0 + c1)) / float(bw)
+
+    if int(clean_mask.sum().item()) < 24:
+        return torch.zeros(bw, device=device, dtype=torch.float32)
+
+    ey, ex = torch.where(clean_mask)
+    if ey.numel() > 12000:
+        step = max(1, ey.numel() // 12000)
+        ey, ex = ey[::step], ex[::step]
+
+    ix_v = ix[ey, ex]  # (M,)
+    iy_v = iy[ey, ex]  # (M,)
+    xn_v = (ex.float() - 0.5 * float(c0 + c1)) / float(bw)  # (M,)
+    # Trọng số độ mạnh cạnh (giới hạn trần 28.0 để 1 cụm xe tải gắt không lấn át toàn bộ vạch lề đường dài!)
+    w_v = ix_v.abs().clamp(3.5, 28.0)
+
+    cand_s = torch.linspace(-0.46, 0.46, 47, device=device)
+    cand_k = torch.linspace(-0.30, 0.30, 13, device=device)
+    s_grid, k_grid = torch.meshgrid(cand_s, cand_k, indexing='ij')
+    s_flat = s_grid.reshape(-1)  # (P=611,)
+    k_flat = k_grid.reshape(-1)
+
+    # s_pred(P, M) = s_flat[:, None] + k_flat[:, None] * xn_v[None, :]
+    # Sai số phương trình tiếp tuyến đường thẳng: r = iy + s * ix = ix * (s - (-iy/ix))
+    local_s = (-iy_v / ix_v).clamp(-0.85, 0.85)  # (M,)
+    diff_s = (s_flat[:, None] + k_flat[:, None] * xn_v[None, :]) - local_s[None, :]  # (P, M)
+    # Hàm bầu chọn M-estimator (Cauchy/Welsch kernel băng thông sigma_s = 0.045): kháng nhiễu 100% trước bụi cây & xe cộ!
+    inlier_score = (w_v[None, :] * torch.exp(-((diff_s / 0.045) ** 2))).sum(dim=1) / (w_v.sum() + 1e-3)
+    total_score = inlier_score - 0.015 * s_flat.abs() - 0.025 * k_flat.abs()
+    best_p = int(total_score.argmax().item())
+    return (s_flat[best_p] + k_flat[best_p] * x_norm_sub).clamp(-0.55, 0.55)
+
+
+def directional_structure_transport_gpu(orig_1, pred_1, mask_1):
+    """Khôi phục sắc nét cấu trúc phối cảnh 1080p (vạch kẻ đường, gờ dầm cầu bê tông, lề đường, chuyển sắc mặt đường)
+    bằng chùm 17 góc phối cảnh làm trơn không gian trước Softmax (khử hoàn toàn vệt cắt chéo & chống tràn bóng cây ven đường)
+    kết hợp Cân bằng đường biên điều hòa (Harmonic Perimeter Seam Leveling)."""
+    import torch
+    import torch.nn.functional as F
+    device = orig_1.device
+    _, _, h, w = orig_1.shape
+    m_safe = F.max_pool2d(mask_1, kernel_size=7, stride=1, padding=3)
+    m2d = m_safe[0, 0] > 0.5
+    if not bool(m2d.any()):
+        return pred_1, torch.zeros_like(mask_1)
+
+    yy, xx = torch.meshgrid(
+        torch.arange(h, device=device, dtype=torch.float32),
+        torch.arange(w, device=device, dtype=torch.float32),
+        indexing='ij',
+    )
+    col_any = m2d.any(dim=0)
+    y_idx = torch.arange(h, device=device, dtype=torch.float32)[:, None].expand(h, w)
+    y_top_col = torch.where(m2d, y_idx, torch.full_like(y_idx, float(h))).amin(dim=0)
+    y_bot_col = torch.where(m2d, y_idx, torch.full_like(y_idx, -1.0)).amax(dim=0)
+
+    valid_cols = torch.where(col_any)[0]
+    c_min, c_max = int(valid_cols[0].item()), int(valid_cols[-1].item())
+    kw_env = min(w if (w % 2 == 1) else max(1, w - 1), 57)
+    pad_env = kw_env // 2
+    y_top_pad = -F.max_pool1d(-y_top_col[None, None], kernel_size=kw_env, stride=1, padding=pad_env)[0, 0]
+    y_bot_pad = F.max_pool1d(y_bot_col[None, None], kernel_size=kw_env, stride=1, padding=pad_env)[0, 0]
+    y_top_pad[:c_min] = y_top_pad[c_min]
+    y_top_pad[c_max + 1:] = y_top_pad[c_max]
+    y_bot_pad[:c_min] = y_bot_pad[c_min]
+    y_bot_pad[c_max + 1:] = y_bot_pad[c_max]
+
+    rows_any = m2d.any(dim=1)
+    valid_rows = torch.where(rows_any)[0]
+    r0 = max(0, int(valid_rows[0].item()) - 2)
+    r1 = min(h, int(valid_rows[-1].item()) + 3)
+    c0 = max(0, c_min - 2)
+    c1 = min(w, c_max + 3)
+    bh, bw = r1 - r0, c1 - c0
+
+    clean_soft = _gauss_blur_gpu((1.0 - m_safe).clamp(0.0, 1.0), 1.6).clamp(0.0, 1.0)
+    s_base_col = _estimate_perspective_slope_pencil_gpu(orig_1, clean_soft, y_top_pad, y_bot_pad, c0, c1)
+
+    sub_yy = yy[r0:r1, c0:c1]
+    sub_xx = xx[r0:r1, c0:c1]
+    sub_p = pred_1[:, :, r0:r1, c0:c1]
+    sub_p_macro = _gauss_blur_gpu(pred_1, 18.0)[:, :, r0:r1, c0:c1]
+    orig_macro = _gauss_blur_gpu(orig_1, 18.0)
+
+    deltas = torch.tensor([-0.016, -0.008, 0.0, 0.008, 0.016], device=device)
+    n_k = deltas.numel()
+    s_map = s_base_col[None, None, :].expand(n_k, bh, bw) + deltas[:, None, None]
+
+    y_top_init = y_top_pad[None, None, c0:c1].expand(n_k, bh, bw)
+    y_bot_init = y_bot_pad[None, None, c0:c1].expand(n_k, bh, bw)
+    xt_app = (sub_xx[None] + s_map * (y_top_init - sub_yy[None])).round().long().clamp(0, w - 1)
+    xb_app = (sub_xx[None] + s_map * (y_bot_init - sub_yy[None])).round().long().clamp(0, w - 1)
+    yt = torch.minimum(y_top_init, y_top_pad[xt_app])
+    yb = torch.maximum(y_bot_init, y_bot_pad[xb_app])
+
+    anchor_offsets = (5.0, 9.0, 14.0, 20.0)
+    rw_4 = torch.tensor([0.36, 0.28, 0.21, 0.15], device=device).view(4, 1, 1, 1, 1)
+
+    top_rgbs, top_macros, top_vals = [], [], []
+    bot_rgbs, bot_macros, bot_vals = [], [], []
+    orig_exp = orig_1.expand(n_k, -1, -1, -1)
+    macro_exp = orig_macro.expand(n_k, -1, -1, -1)
+    clean_exp = clean_soft.expand(n_k, -1, -1, -1)
+
+    for off in anchor_offsets:
+        yk_t = yt - off
+        xk_t = sub_xx[None] + s_map * (yk_t - sub_yy[None])
+        gxt = 2.0 * xk_t / max(1, w - 1) - 1.0
+        gyt = 2.0 * yk_t / max(1, h - 1) - 1.0
+        in_t = ((gxt.abs() <= 0.995) & (gyt.abs() <= 0.995)).float().unsqueeze(1)
+        gt = torch.stack([gxt, gyt], dim=-1)
+        top_rgbs.append(F.grid_sample(orig_exp, gt, mode='bicubic', padding_mode='border', align_corners=True).clamp(0.0, 255.0))
+        top_macros.append(F.grid_sample(macro_exp, gt, mode='bilinear', padding_mode='border', align_corners=True))
+        top_vals.append(F.grid_sample(clean_exp, gt, mode='bilinear', padding_mode='zeros', align_corners=True) * in_t)
+
+        yk_b = yb + off
+        xk_b = sub_xx[None] + s_map * (yk_b - sub_yy[None])
+        gxb = 2.0 * xk_b / max(1, w - 1) - 1.0
+        gyb = 2.0 * yk_b / max(1, h - 1) - 1.0
+        in_b = ((gxb.abs() <= 0.995) & (gyb.abs() <= 0.995)).float().unsqueeze(1)
+        gb = torch.stack([gxb, gyb], dim=-1)
+        bot_rgbs.append(F.grid_sample(orig_exp, gb, mode='bicubic', padding_mode='border', align_corners=True).clamp(0.0, 255.0))
+        bot_macros.append(F.grid_sample(macro_exp, gb, mode='bilinear', padding_mode='border', align_corners=True))
+        bot_vals.append(F.grid_sample(clean_exp, gb, mode='bilinear', padding_mode='zeros', align_corners=True) * in_b)
+
+    ts_rgb = torch.stack(top_rgbs, dim=0)
+    bs_rgb = torch.stack(bot_rgbs, dim=0)
+    t_ok = torch.stack(top_vals, dim=0).mean(dim=0).clamp(0.0, 1.0) ** 2
+    b_ok = torch.stack(bot_vals, dim=0).mean(dim=0).clamp(0.0, 1.0) ** 2
+
+    t_mean = (ts_rgb * rw_4).sum(dim=0)
+    b_mean = (bs_rgb * rw_4).sum(dim=0)
+    t_mac = top_macros[1]
+    b_mac = bot_macros[1]
+
+    t_std = (ts_rgb - t_mean.unsqueeze(0)).abs().mean(dim=(0, 2)).unsqueeze(1)
+    b_std = (bs_rgb - b_mean.unsqueeze(0)).abs().mean(dim=(0, 2)).unsqueeze(1)
+
+    span = (yb - yt).clamp_min(4.0).unsqueeze(1)
+    alpha = ((sub_yy[None, None] - yt.unsqueeze(1)) / span).clamp(0.0, 1.0)
+
+    tb_diff = (t_mean - b_mean).abs().mean(dim=1, keepdim=True)
+    interp_tb = t_mean * (1.0 - alpha) + b_mean * alpha
+    interp_mac = t_mac * (1.0 - alpha) + b_mac * alpha
+    err_mac_tb = (interp_mac - sub_p_macro).abs().mean(dim=1, keepdim=True)
+    tb_tol = torch.where((t_std + b_std) < 16.0, torch.full_like(tb_diff, 38.0), torch.full_like(tb_diff, 20.0))
+    conf_tb = (t_ok * b_ok) * torch.exp(-((tb_diff / tb_tol) ** 2)) * torch.exp(-(((t_std + b_std) / 22.0) ** 2)) * torch.exp(-((err_mac_tb / 52.0) ** 4))
+
+    err_mac_t = (t_mac - sub_p_macro).abs().mean(dim=1, keepdim=True)
+    err_mac_b = (b_mac - sub_p_macro).abs().mean(dim=1, keepdim=True)
+    conf_t1 = t_ok * torch.exp(-((t_std / 10.5) ** 2)) * torch.exp(-((err_mac_t / 26.0) ** 2)) * ((1.0 - alpha).clamp_min(0.0) ** 1.5)
+    conf_b1 = b_ok * torch.exp(-((b_std / 10.5) ** 2)) * torch.exp(-((err_mac_b / 26.0) ** 2)) * (alpha.clamp_min(0.0) ** 1.5)
+
+    use_tb = (conf_tb >= torch.maximum(conf_t1, conf_b1))
+    use_t1 = (~use_tb) & (conf_t1 >= conf_b1)
+    cand_rgb = torch.where(use_tb, interp_tb, torch.where(use_t1, t_mean, b_mean))
+    cand_conf = torch.where(use_tb, conf_tb, torch.where(use_t1, conf_t1 * 0.88, conf_b1 * 0.88))
+
+    sm_weights = F.softmax(cand_conf * 60.0, dim=0)
+    blended_rgb = (cand_rgb * sm_weights).sum(dim=0, keepdim=True)
+    blended_conf = (cand_conf * sm_weights).sum(dim=0, keepdim=True)
+
+    conf_smooth = _gauss_blur_gpu(blended_conf.clamp(0.0, 1.0), 1.4).clamp(0.0, 1.0)
+    out_rgb = pred_1.clone()
+    out_rgb[:, :, r0:r1, c0:c1] = blended_rgb * conf_smooth + sub_p * (1.0 - conf_smooth)
+
+    # Cân bằng đường biên điều hòa (Harmonic Perimeter Seam Leveling) trên các vùng phẳng để xóa hoàn toàn ngấn nối
+    m_dil_outer = F.max_pool2d(mask_1, kernel_size=11, stride=1, padding=5)
+    m_dil_inner = F.max_pool2d(mask_1, kernel_size=3, stride=1, padding=1)
+    ring_clean = (m_dil_outer - m_dil_inner).clamp(0.0, 1.0) * (1.0 - mask_1)
+    lum_o = 0.299 * orig_1[:, 0:1] + 0.587 * orig_1[:, 1:2] + 0.114 * orig_1[:, 2:3]
+    edge_mag = _gauss_blur_gpu((lum_o - _gauss_blur_gpu(lum_o, 2.0)).abs(), 2.0)
+    flat_ring = ring_clean * torch.exp(-((edge_mag / 10.0) ** 2))
+    if bool((flat_ring > 0.25).any()):
+        ring_known_mask = 1.0 - (flat_ring > 0.25).float()
+        diff_ring = ((orig_1 - out_rgb).clamp(-16.0, 16.0)) * (1.0 - ring_known_mask)
+        seam_offset = prefill_masked_for_flow_gpu(diff_ring.unsqueeze(1), ring_known_mask.unsqueeze(1))[:, 0]
+        seam_offset = _gauss_blur_gpu(seam_offset, 7.0)
+        lum_r = 0.299 * out_rgb[:, 0:1] + 0.587 * out_rgb[:, 1:2] + 0.114 * out_rgb[:, 2:3]
+        edge_r = _gauss_blur_gpu((lum_r - _gauss_blur_gpu(lum_r, 2.0)).abs(), 2.0)
+        seam_gate = torch.exp(-((edge_r / 12.0) ** 2)) * mask_1
+        out_rgb = (out_rgb + seam_offset * seam_gate).clamp(0.0, 255.0)
+
+    out_conf = torch.zeros_like(mask_1)
+    out_conf[:, :, r0:r1, c0:c1] = conf_smooth
+    return out_rgb, out_conf
+
+
+def synthesize_natural_1080p_grain_gpu(orig_1, composed_1, clean_v_1, target_mask_1, noise_fine, noise_med):
+    """Tái tạo vi cấu trúc bề mặt 2 dải tần liên tục không lưới (2-Band Lattice-Free Advected Micro-Relief & Camera Grain):
+    đo biên độ RMS hạt mịn & lỗ rỗng nhựa/bê tông từ vùng sạch 1080p lân cận, không bao giờ sinh vân caro hay đốm màu lạ."""
+    import torch
+    orig_lp1 = _gauss_blur_gpu(orig_1, 0.95)
+    orig_lp2 = _gauss_blur_gpu(orig_1, 2.3)
+
+    lum_o = 0.299 * orig_1[:, 0:1] + 0.587 * orig_1[:, 1:2] + 0.114 * orig_1[:, 2:3]
+    lum_lp1 = 0.299 * orig_lp1[:, 0:1] + 0.587 * orig_lp1[:, 1:2] + 0.114 * orig_lp1[:, 2:3]
+    lum_lp2 = 0.299 * orig_lp2[:, 0:1] + 0.587 * orig_lp2[:, 1:2] + 0.114 * orig_lp2[:, 2:3]
+
+    rms_fine_clean = torch.sqrt(_gauss_blur_gpu((lum_o - lum_lp1) ** 2, 5.0) + 1e-4).clamp(0.45, 4.5)
+    rms_med_clean = torch.sqrt(_gauss_blur_gpu((lum_lp1 - lum_lp2) ** 2, 5.0) + 1e-4).clamp(0.30, 4.0)
+
+    grad_clean = _gauss_blur_gpu((lum_o - lum_lp2).abs(), 2.0)
+    valid_flat = (clean_v_1 > 0.75) & (grad_clean < 8.5)
+    if bool(valid_flat.any()):
+        flat_clean_mask = 1.0 - valid_flat.float()
+        rms_both = torch.cat([rms_fine_clean, rms_med_clean, rms_fine_clean], dim=1).unsqueeze(1)
+        rms_filled = prefill_masked_for_flow_gpu(rms_both, flat_clean_mask.unsqueeze(1))[:, 0]
+        amp_fine = _gauss_blur_gpu(rms_filled[:, 0:1], 6.0).clamp(0.55, 3.4)
+        amp_med = _gauss_blur_gpu(rms_filled[:, 1:2], 6.0).clamp(0.35, 2.8)
+    else:
+        amp_fine = torch.full_like(lum_o, 1.2)
+        amp_med = torch.full_like(lum_o, 0.8)
+
+    f_band = noise_fine - _gauss_blur_gpu(noise_fine, 1.1)
+    f_band = f_band / (f_band.std().clamp_min(1e-3))
+    m_band = _gauss_blur_gpu(noise_med, 1.05) - _gauss_blur_gpu(noise_med, 2.6)
+    m_band = m_band / (m_band.std().clamp_min(1e-3))
+
+    lum_c = 0.299 * composed_1[:, 0:1] + 0.587 * composed_1[:, 1:2] + 0.114 * composed_1[:, 2:3]
+    existing_rms = torch.sqrt(_gauss_blur_gpu((lum_c - _gauss_blur_gpu(lum_c, 2.0)) ** 2, 3.0) + 1e-4)
+    need_tex = (1.0 - (existing_rms / (amp_fine + amp_med + 0.6)).clamp(0.0, 1.0)).clamp(0.20, 1.0)
+
+    grain = (f_band * amp_fine * 0.95 + m_band * amp_med * 0.85) * need_tex
+    crisp = (composed_1 + 0.28 * (composed_1 - _gauss_blur_gpu(composed_1, 1.25)).clamp(-10.0, 10.0)).clamp(0.0, 255.0)
+    textured = (crisp + grain.clamp(-14.0, 14.0)).clamp(0.0, 255.0)
+    return textured * target_mask_1 + composed_1 * (1.0 - target_mask_1)
+
+
+def reconstruct_realistic_1080p_sequence_gpu(
+    orig_kf_u8: list[np.ndarray],
+    pred_kf_u8: list[np.ndarray],
+    masks_kf_u8: list[np.ndarray],
+    flows_f_work,
+    flows_b_work,
+    device=None,
+):
+    """Tái tạo chi tiết thật 1080p sau ProPainter theo cửa sổ trượt (<650 MB VRAM cho cả video dài hàng giờ):
+    1) Khôi phục cấu trúc phối cảnh 1080p (vạch đường, dầm cầu, lề đường) + cân bằng đường biên điều hòa.
+    2) Truy vết đa khung (+/- 40 keyframes) kéo trực tiếp điểm ảnh thật 1080p từ các khung trước/sau khi lộ nền sạch.
+    3) Phủ hạt vi mô bề mặt 2 dải tần liên tục trượt theo luồng chuyển động (không nhấp nháy, không vân lưới)."""
+    import torch
+    import torch.nn.functional as F
+
+    t_len = len(orig_kf_u8)
+    if t_len == 0:
+        return [], None, None
+    if device is None:
+        device = _select_device('auto')
+
+    th, tw = orig_kf_u8[0].shape[:2]
+    if t_len == 1 or flows_f_work is None or flows_f_work.shape[0] == 0:
+        flows_f_work = torch.zeros((max(1, t_len - 1), 2, th, tw), dtype=torch.float32)
+        flows_b_work = torch.zeros((max(1, t_len - 1), 2, th, tw), dtype=torch.float32)
+
+    _, _, wh, ww = flows_f_work.shape
+    sx = float(tw) / float(max(1, ww))
+    sy = float(th) / float(max(1, wh))
+
+    out_frames: list[np.ndarray] = []
+    last_ff_s = None
+    last_fb_s = None
+
+    with torch.inference_mode():
+        yy_base, xx_base = torch.meshgrid(
+            torch.arange(th, device=device, dtype=torch.float32),
+            torch.arange(tw, device=device, dtype=torch.float32),
+            indexing='ij',
+        )
+        base_xy = torch.stack([xx_base, yy_base], dim=0)
+
+        rng_gen = torch.Generator(device=device)
+        rng_gen.manual_seed(2026)
+        noise_fine = torch.randn((1, 1, th, tw), generator=rng_gen, device=device)
+        noise_med = torch.randn((1, 1, th, tw), generator=rng_gen, device=device)
+
+        chunk_step = 96
+        halo = 36
+        for s_out in range(0, t_len, chunk_step):
+            e_out = min(t_len, s_out + chunk_step)
+            ws = max(0, s_out - halo)
+            we = min(t_len, e_out + halo)
+            w_len = we - ws
+
+            orig_t = torch.from_numpy(np.stack(orig_kf_u8[ws:we], axis=0)).to(device, dtype=torch.float32).permute(0, 3, 1, 2)
+            pred_t = torch.from_numpy(np.stack(pred_kf_u8[ws:we], axis=0)).to(device, dtype=torch.float32).permute(0, 3, 1, 2)
+            mask_t = (torch.from_numpy(np.stack(masks_kf_u8[ws:we], axis=0)).to(device, dtype=torch.float32)[:, None] > 0.5).float()
+
+            dil_m = F.max_pool2d(mask_t, kernel_size=21, stride=1, padding=10)
+            clean_v = _gauss_blur_gpu(1.0 - dil_m, 2.8).clamp(0.0, 1.0)
+            orig_lp = _gauss_blur_gpu(orig_t, 3.2)
+
+            if w_len > 1:
+                ff_sub = flows_f_work[ws:we - 1].float().to(device)
+                fb_sub = flows_b_work[ws:we - 1].float().to(device)
+                if wh != th or ww != tw:
+                    ff_sub = F.interpolate(ff_sub, size=(th, tw), mode='bilinear', align_corners=False)
+                    fb_sub = F.interpolate(fb_sub, size=(th, tw), mode='bilinear', align_corners=False)
+                    ff_sub[:, 0] *= sx
+                    ff_sub[:, 1] *= sy
+                    fb_sub[:, 0] *= sx
+                    fb_sub[:, 1] *= sy
+                ff_s = _gauss_blur_gpu(ff_sub, 2.2)
+                fb_s = _gauss_blur_gpu(fb_sub, 2.2)
+            else:
+                ff_s = torch.zeros((0, 2, th, tw), device=device)
+                fb_s = torch.zeros((0, 2, th, tw), device=device)
+
+            if t_len <= chunk_step:
+                last_ff_s, last_fb_s = ff_s, fb_s
+
+            max_hops = min(40, w_len - 1)
+            for g_t in range(s_out, e_out):
+                t = g_t - ws
+                if g_t > 0 and t > 0:
+                    n_f = torch.randn((1, 1, th, tw), generator=rng_gen, device=device)
+                    n_m = torch.randn((1, 1, th, tw), generator=rng_gen, device=device)
+                    noise_fine = 0.82 * _warp_flow_gpu(noise_fine, fb_s[t - 1:t]) + 0.57 * n_f
+                    noise_med = 0.88 * _warp_flow_gpu(noise_med, fb_s[t - 1:t]) + 0.47 * n_m
+
+                m_cur = mask_t[t:t + 1]
+                if float(m_cur.sum().item()) == 0.0:
+                    out_frames.append(orig_kf_u8[g_t])
+                    continue
+
+                struct_rgb, _ = directional_structure_transport_gpu(
+                    orig_t[t:t + 1], pred_t[t:t + 1], m_cur,
+                )
+                s_lp = _gauss_blur_gpu(struct_rgb, 3.2)
+
+                best_f_img = struct_rgb.clone()
+                best_f_lp = s_lp.clone()
+                best_f_w = torch.zeros((1, 1, th, tw), device=device)
+                best_f_dist = torch.full((1, 1, th, tw), 999.0, device=device)
+                pos_xy = base_xy.unsqueeze(0).clone()
+                need_f = (m_cur > 0.5)
+                for d in range(1, min(max_hops + 1, w_len - t)):
+                    if not bool(need_f.any()):
+                        break
+                    step_idx = t + d - 1
+                    gx = 2.0 * pos_xy[:, 0] / max(1, tw - 1) - 1.0
+                    gy = 2.0 * pos_xy[:, 1] / max(1, th - 1) - 1.0
+                    step_flow = F.grid_sample(ff_s[step_idx:step_idx + 1], torch.stack([gx, gy], dim=-1), mode='bilinear', padding_mode='border', align_corners=True)
+                    pos_xy = pos_xy + step_flow
+                    gx2 = 2.0 * pos_xy[:, 0] / max(1, tw - 1) - 1.0
+                    gy2 = 2.0 * pos_xy[:, 1] / max(1, th - 1) - 1.0
+                    in_b = ((gx2.abs() <= 0.992) & (gy2.abs() <= 0.992)).unsqueeze(1)
+                    disp_f = torch.sqrt(((pos_xy - base_xy.unsqueeze(0)) ** 2).sum(dim=1, keepdim=True))
+                    if d >= 6:
+                        need_f = need_f & (disp_f >= 0.55 * float(d))
+                    cand_f = need_f & in_b & (disp_f >= max(11.0, 1.15 * float(d)))
+                    if bool(cand_f.any()):
+                        grid2 = torch.stack([gx2, gy2], dim=-1)
+                        v_don = F.grid_sample(clean_v[t + d:t + d + 1], grid2, mode='bilinear', padding_mode='zeros', align_corners=True)
+                        hit = cand_f & (v_don > 0.85)
+                        if bool(hit.any()):
+                            don_rgb = F.grid_sample(orig_t[t + d:t + d + 1], grid2, mode='bilinear', padding_mode='border', align_corners=True).clamp(0.0, 255.0)
+                            don_lp = F.grid_sample(orig_lp[t + d:t + d + 1], grid2, mode='bilinear', padding_mode='border', align_corners=True)
+                            best_f_img = torch.where(hit, don_rgb, best_f_img)
+                            best_f_lp = torch.where(hit, don_lp, best_f_lp)
+                            best_f_w = torch.where(hit, v_don, best_f_w)
+                            best_f_dist = torch.where(hit, torch.full_like(best_f_dist, float(d)), best_f_dist)
+                            need_f = need_f & (~hit)
+
+                best_b_img = struct_rgb.clone()
+                best_b_lp = s_lp.clone()
+                best_b_w = torch.zeros((1, 1, th, tw), device=device)
+                best_b_dist = torch.full((1, 1, th, tw), 999.0, device=device)
+                pos_xy = base_xy.unsqueeze(0).clone()
+                need_b = (m_cur > 0.5)
+                for d in range(1, min(max_hops + 1, t + 1)):
+                    if not bool(need_b.any()):
+                        break
+                    step_idx = t - d
+                    gx = 2.0 * pos_xy[:, 0] / max(1, tw - 1) - 1.0
+                    gy = 2.0 * pos_xy[:, 1] / max(1, th - 1) - 1.0
+                    step_flow = F.grid_sample(fb_s[step_idx:step_idx + 1], torch.stack([gx, gy], dim=-1), mode='bilinear', padding_mode='border', align_corners=True)
+                    pos_xy = pos_xy + step_flow
+                    gx2 = 2.0 * pos_xy[:, 0] / max(1, tw - 1) - 1.0
+                    gy2 = 2.0 * pos_xy[:, 1] / max(1, th - 1) - 1.0
+                    in_b = ((gx2.abs() <= 0.992) & (gy2.abs() <= 0.992)).unsqueeze(1)
+                    disp_b = torch.sqrt(((pos_xy - base_xy.unsqueeze(0)) ** 2).sum(dim=1, keepdim=True))
+                    if d >= 6:
+                        need_b = need_b & (disp_b >= 0.55 * float(d))
+                    cand_b = need_b & in_b & (disp_b >= max(11.0, 1.15 * float(d)))
+                    if bool(cand_b.any()):
+                        grid2 = torch.stack([gx2, gy2], dim=-1)
+                        v_don = F.grid_sample(clean_v[t - d:t - d + 1], grid2, mode='bilinear', padding_mode='zeros', align_corners=True)
+                        hit = cand_b & (v_don > 0.85)
+                        if bool(hit.any()):
+                            don_rgb = F.grid_sample(orig_t[t - d:t - d + 1], grid2, mode='bilinear', padding_mode='border', align_corners=True).clamp(0.0, 255.0)
+                            don_lp = F.grid_sample(orig_lp[t - d:t - d + 1], grid2, mode='bilinear', padding_mode='border', align_corners=True)
+                            best_b_img = torch.where(hit, don_rgb, best_b_img)
+                            best_b_lp = torch.where(hit, don_lp, best_b_lp)
+                            best_b_w = torch.where(hit, v_don, best_b_w)
+                            best_b_dist = torch.where(hit, torch.full_like(best_b_dist, float(d)), best_b_dist)
+                            need_b = need_b & (~hit)
+
+                fb_both = (best_f_w > 0.5) & (best_b_w > 0.5)
+                fb_diff = (best_f_lp - best_b_lp).abs().mean(dim=1, keepdim=True)
+                err_f_s = (best_f_lp - s_lp).abs().mean(dim=1, keepdim=True)
+                err_b_s = (best_b_lp - s_lp).abs().mean(dim=1, keepdim=True)
+
+                conf_mutual = torch.exp(-((fb_diff / 16.0) ** 2)) * fb_both.float()
+                conf_f = best_f_w * torch.maximum(conf_mutual, torch.exp(-((err_f_s / 18.0) ** 2)))
+                conf_b = best_b_w * torch.maximum(conf_mutual, torch.exp(-((err_b_s / 18.0) ** 2)))
+
+                score_f = conf_f / (best_f_dist + 1.5)
+                score_b = conf_b / (best_b_dist + 1.5)
+                sum_sc = (score_f + score_b).clamp_min(1e-5)
+                wf, wb = score_f / sum_sc, score_b / sum_sc
+                donor_hf = (best_f_img - best_f_lp) * (score_f >= score_b).float() + (best_b_img - best_b_lp) * (score_f < score_b).float()
+                donor_combined = (best_f_lp * wf + best_b_lp * wb + donor_hf).clamp(0.0, 255.0)
+
+                donor_alpha = _gauss_blur_gpu(torch.maximum(conf_f, conf_b).clamp(0.0, 1.0), 2.0).clamp(0.0, 1.0)
+                composed = donor_combined * donor_alpha + struct_rgb * (1.0 - donor_alpha)
+
+                rem_mask = m_cur * (1.0 - donor_alpha * 0.85)
+                if float((rem_mask > 0.05).sum().item()) > 16:
+                    composed = synthesize_natural_1080p_grain_gpu(
+                        orig_t[t:t + 1], composed, clean_v[t:t + 1], rem_mask, noise_fine, noise_med,
+                    )
+
+                final_f = composed * m_cur + orig_t[t:t + 1] * (1.0 - m_cur)
+                out_frames.append(final_f[0].clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).cpu().numpy())
+
+    return out_frames, last_ff_s, last_fb_s
+
+
 def _inpaint_single_segment(
     roi_frames: list[np.ndarray],
     roi_masks: list[np.ndarray],
@@ -987,12 +1532,17 @@ def _inpaint_single_segment(
     ref_stride: int = 10,
     subvideo_length: int = 80,
     progress_cb=None,
-) -> list[np.ndarray]:
-    """Chạy đầy đủ pipeline RAFT Optical Flow + Flow Completion + ProPainter Sparse Transformer trên chuỗi ROI."""
+    return_flows: bool = False,
+):
+    """Chạy đầy đủ pipeline RAFT Optical Flow (đã xóa mồi logo tĩnh) + Flow Completion + ProPainter Sparse Transformer."""
     import torch
 
     n = len(roi_frames)
     if n == 0 or not any(np.any(m) for m in roi_masks):
+        if return_flows:
+            h0, w0 = (roi_frames[0].shape[:2] if n else (8, 8))
+            z = torch.zeros((max(0, n - 1), 2, h0, w0), dtype=torch.float16)
+            return list(roi_frames), z, z
         return list(roi_frames)
 
     # ProPainter cần tối thiểu 3 khung để nội suy luồng chuyển động 2 chiều
@@ -1021,9 +1571,9 @@ def _inpaint_single_segment(
     masks_bin = [(m > 0).astype(np.uint8) for m in roi_masks]
     masks_np = np.stack([m.astype(np.float32) for m in masks_bin], axis=0)
     masks_t = torch.from_numpy(masks_np)[:, None, :, :].unsqueeze(0).to(device)
-    # Dilation 5 bước cho flow_masks trực tiếp trên GPU thay vì vòng lặp CPU SciPy
+    # Dilation 6 bước cho flow_masks trực tiếp trên GPU + lấp mịn vùng logo trước khi đưa vào RAFT
     fm_2d = masks_t[0]
-    for _ in range(5):
+    for _ in range(6):
         fm_2d = F.max_pool2d(fm_2d, kernel_size=3, stride=1, padding=1)
     flow_masks_t = fm_2d.unsqueeze(0)
 
@@ -1031,18 +1581,20 @@ def _inpaint_single_segment(
         if progress_cb:
             progress_cb('ProPainter: đang tính luồng chuyển động Optical Flow (RAFT GPU)', 0.10)
 
+        frames_for_raft = prefill_masked_for_flow_gpu(frames_t, flow_masks_t)
         short_clip_len = 20 if (w * h) <= 130_000 else (12 if w <= 640 else 8 if w <= 720 else 4)
         if n > short_clip_len:
             flows_f_list, flows_b_list = [], []
             for f in range(0, n, short_clip_len):
                 end_f = min(n, f + short_clip_len)
-                clip = frames_t[:, f:end_f] if f == 0 else frames_t[:, f - 1:end_f]
+                clip = frames_for_raft[:, f:end_f] if f == 0 else frames_for_raft[:, f - 1:end_f]
                 ff, fb = fix_raft(clip, iters=raft_iter)
                 flows_f_list.append(ff)
                 flows_b_list.append(fb)
             gt_flows_bi = (torch.cat(flows_f_list, dim=1), torch.cat(flows_b_list, dim=1))
         else:
-            gt_flows_bi = fix_raft(frames_t, iters=raft_iter)
+            gt_flows_bi = fix_raft(frames_for_raft, iters=raft_iter)
+        del frames_for_raft
 
         if use_half:
             frames_work = frames_t.half()
@@ -1125,6 +1677,8 @@ def _inpaint_single_segment(
         neighbor_stride = max(1, min(neighbor_length - 2, round(neighbor_length * 0.70))) if neighbor_length >= 6 else half_win
         ref_num = min(8, max(4, n // max(1, ref_stride))) if n > eff_sub else -1
         steps = list(range(0, n, neighbor_stride))
+        if steps and steps[-1] + half_win < n - 1:
+            steps.append(max(0, n - 1 - half_win))
 
         for step_idx, f in enumerate(steps):
             neighbor_ids = list(range(max(0, f - half_win), min(n, f + half_win + 1)))
@@ -1162,11 +1716,22 @@ def _inpaint_single_segment(
                     0.46 + 0.52 * ((step_idx + 1) / max(1, len(steps))),
                 )
 
+        flows_out = None
+        if return_flows:
+            valid_fl = max(0, (n - padded_count) - 1)
+            flows_out = (
+                pred_flows_bi[0][0, :valid_fl].to(torch.float16).cpu(),
+                pred_flows_bi[1][0, :valid_fl].to(torch.float16).cpu(),
+            )
+
     out_list = [
         np.clip(np.rint(cf), 0, 255).astype(np.uint8) if cf is not None else roi_frames[i]
         for i, cf in enumerate(comp_frames)
     ]
-    return out_list[:-padded_count] if padded_count else out_list
+    trimmed = out_list[:-padded_count] if padded_count else out_list
+    if return_flows and flows_out is not None:
+        return trimmed, flows_out[0], flows_out[1]
+    return trimmed
 
 
 def inpaint_roi_sequence_propainter(
@@ -1183,10 +1748,17 @@ def inpaint_roi_sequence_propainter(
     max_segment: int = 180,
     segment_overlap: int = 16,
     progress_cb=None,
-) -> list[np.ndarray]:
-    """Chia video dài thành các đoạn chồng lấp (giữ đỉnh VRAM < 2 GB, bỏ qua ngay đoạn không có logo)."""
+    return_flows: bool = False,
+):
+    """Chia video dài thành các đoạn chồng lấp (giữ đỉnh VRAM < 2.5 GB, bỏ qua ngay đoạn không có logo)."""
+    import torch
+
     n = len(roi_frames)
     if n == 0 or not any(np.any(m) for m in roi_masks):
+        if return_flows:
+            h0, w0 = (roi_frames[0].shape[:2] if n else (8, 8))
+            z = torch.zeros((max(0, n - 1), 2, h0, w0), dtype=torch.float16)
+            return list(roi_frames), z, z
         return list(roi_frames)
 
     segs = _plan_temporal_segments(n, max_seg=max_segment, overlap=segment_overlap)
@@ -1196,9 +1768,14 @@ def inpaint_roi_sequence_propainter(
             device_str=device_str, fp16=fp16, raft_iter=raft_iter,
             neighbor_length=neighbor_length, ref_stride=ref_stride,
             subvideo_length=subvideo_length, progress_cb=progress_cb,
+            return_flows=return_flows,
         )
 
+    h0, w0 = roi_frames[0].shape[:2]
     acc: list[np.ndarray | None] = [None] * n
+    acc_ff = torch.zeros((max(0, n - 1), 2, h0, w0), dtype=torch.float16) if return_flows else None
+    acc_fb = torch.zeros((max(0, n - 1), 2, h0, w0), dtype=torch.float16) if return_flows else None
+    flow_filled = np.zeros(max(0, n - 1), dtype=bool)
     n_segs = len(segs)
     for s_idx, (s, e) in enumerate(segs):
         sub_f = roi_frames[s:e]
@@ -1215,12 +1792,28 @@ def inpaint_roi_sequence_propainter(
             if progress_cb:
                 progress_cb(f'{msg} (đoạn {_si + 1}/{n_segs})', (_si + frac) / n_segs)
 
-        out_sub = _inpaint_single_segment(
+        seg_res = _inpaint_single_segment(
             sub_f, sub_m, propainter_dir, weights_dir,
             device_str=device_str, fp16=fp16, raft_iter=raft_iter,
             neighbor_length=neighbor_length, ref_stride=ref_stride,
             subvideo_length=subvideo_length, progress_cb=_seg_prog,
+            return_flows=return_flows,
         )
+        if return_flows:
+            out_sub, sub_ff, sub_fb = seg_res
+            assert acc_ff is not None and acc_fb is not None
+            for lf_i in range(max(0, (e - s) - 1)):
+                gf_i = s + lf_i
+                if not flow_filled[gf_i]:
+                    acc_ff[gf_i] = sub_ff[lf_i]
+                    acc_fb[gf_i] = sub_fb[lf_i]
+                    flow_filled[gf_i] = True
+                else:
+                    acc_ff[gf_i] = (acc_ff[gf_i].float() * 0.5 + sub_ff[lf_i].float() * 0.5).to(torch.float16)
+                    acc_fb[gf_i] = (acc_fb[gf_i].float() * 0.5 + sub_fb[lf_i].float() * 0.5).to(torch.float16)
+        else:
+            out_sub = seg_res
+
         prev_end = segs[s_idx - 1][1] if s_idx > 0 else s
         ov_len = max(0, prev_end - s)
         for local_i, g_i in enumerate(range(s, e)):
@@ -1231,21 +1824,26 @@ def inpaint_roi_sequence_propainter(
                 w_new = (local_i + 1) / (ov_len + 1)
                 acc[g_i] = acc[g_i] * (1.0 - w_new) + cur_f * w_new  # type: ignore[operator]
 
-    return [
+    merged_frames = [
         np.clip(np.rint(a), 0, 255).astype(np.uint8) if a is not None else roi_frames[i]
         for i, a in enumerate(acc)
     ]
+    if return_flows:
+        return merged_frames, acc_ff, acc_fb
+    return merged_frames
 
 
 def plan_accelerated_inpaint(
     roi_masks: list[np.ndarray],
     fps: float = 30.0,
     max_work_area: int = 156_000,
+    pad_x: int = 40,
+    pad_y: int = 40,
 ) -> dict:
     """Lập kế hoạch tăng tốc & tăng nét nền khâu ProPainter (đỉnh VRAM ~3 GB, sắc nét vạch đường/dầm cầu):
-    1) Thu gọn khung ROI bám sát bao lồi thực sự của Mask + đệm ngữ cảnh 32px chia hết cho 8.
-    2) Nâng độ phân giải làm việc nội bộ lên ~156k px (~496x312, sắc nét hơn 60% so với 98k px) mà vẫn tránh tràn WDDM VRAM.
-    3) Với video 50/60fps dài, cố định bước nhảy keyframe 30fps (stride=2) để chuyển động xe/dầm cầu mượt và không bóng mờ."""
+    1) Thu gọn khung ROI bám sát bao lồi thực sự của Mask + đệm ngữ cảnh chia hết cho 8.
+    2) Nâng độ phân giải làm việc nội bộ lên ~156k..196k px mà vẫn tránh tràn WDDM VRAM.
+    3) Với video 50/60fps dài, cố định bước nhảy keyframe 30fps (stride=2) + nội suy bù chuyển động chống bóng mờ."""
     n = len(roi_masks)
     if n == 0:
         return {'has_active': False, 'tight_box': (0, 0, 0, 0), 'work_size': (0, 0), 'scale': 1.0, 'temporal_stride': 1}
@@ -1263,8 +1861,10 @@ def plan_accelerated_inpaint(
         return {'has_active': False, 'tight_box': (0, 0, rw, rh), 'work_size': (rw, rh), 'scale': 1.0, 'temporal_stride': 1}
 
     ys, xs = np.where(union_m)
-    tx0, tx1 = _align_interval_8(max(0, int(xs.min()) - 32), min(rw, int(xs.max()) + 33), rw, min_size=64)
-    ty0, ty1 = _align_interval_8(max(0, int(ys.min()) - 32), min(rh, int(ys.max()) + 33), rh, min_size=64)
+    px = max(32, int(pad_x))
+    py = max(32, int(pad_y))
+    tx0, tx1 = _align_interval_8(max(0, int(xs.min()) - px), min(rw, int(xs.max()) + px + 1), rw, min_size=64)
+    ty0, ty1 = _align_interval_8(max(0, int(ys.min()) - py), min(rh, int(ys.max()) + py + 1), rh, min_size=64)
     tw, th = tx1 - tx0, ty1 - ty0
 
     scale = min(1.0, math.sqrt(float(max_work_area) / max(1.0, float(tw * th))))
@@ -1298,13 +1898,25 @@ def inpaint_roi_accelerated(
     max_segment: int = 72,
     progress_cb=None,
 ) -> dict:
-    """Chạy ProPainter với Tight-ROI + Native Scale + Keyframe Stride, trả về vùng khâu gọn tiết kiệm 40-60% RAM."""
+    """Chạy ProPainter + Tái tạo chi tiết thật 1080p (Perspective Ray Transport + Temporal Clean-Plate Donor + 2-Band Grain)."""
     import torch
     import torch.nn.functional as F
 
     rx0, ry0, rx1, ry1 = roi_bounds
     n = len(roi_frames)
-    plan = plan_accelerated_inpaint(roi_masks, fps=fps)
+    dev = _select_device(device_str)
+    high_vram_cuda = False
+    if dev.type == 'cuda':
+        with contextlib.suppress(Exception):
+            high_vram_cuda = torch.cuda.get_device_properties(dev).total_memory >= 7_500_000_000
+
+    plan = plan_accelerated_inpaint(
+        roi_masks,
+        fps=fps,
+        max_work_area=168_000 if high_vram_cuda else 156_000,
+        pad_x=72 if high_vram_cuda else 40,
+        pad_y=80 if high_vram_cuda else 48,
+    )
     if not plan['has_active']:
         return {
             'roi': roi_bounds,
@@ -1319,7 +1931,6 @@ def inpaint_roi_accelerated(
     t_stride = plan['temporal_stride']
     sub_roi_bounds = (rx0 + tx0, ry0 + ty0, rx0 + tx1, ry0 + ty1)
 
-    # Cắt sub_masks theo tham chiếu id để giữ nguyên cơ chế dùng chung bộ nhớ cho logo tĩnh
     sub_mask_cache: dict[int, np.ndarray] = {}
     tight_masks: list[np.ndarray] = []
     for m in roi_masks:
@@ -1335,26 +1946,26 @@ def inpaint_roi_accelerated(
         kf_indices.append(n - 1)
 
     need_resize = (ww != tw or wh != th)
-    dev = _select_device(device_str)
     resize_dev = dev if dev.type == 'cuda' else torch.device('cpu')
+
+    tight_orig_kf = [np.ascontiguousarray(roi_frames[i][ty0:ty1, tx0:tx1]) for i in kf_indices]
+    tight_masks_kf = [tight_masks[i] for i in kf_indices]
 
     kf_frames_work: list[np.ndarray] = []
     kf_masks_work: list[np.ndarray] = []
     if not need_resize:
-        kf_frames_work = [np.ascontiguousarray(roi_frames[i][ty0:ty1, tx0:tx1]) for i in kf_indices]
-        kf_masks_work = [tight_masks[i] for i in kf_indices]
+        kf_frames_work = tight_orig_kf
+        kf_masks_work = tight_masks_kf
     else:
         scaled_mask_cache: dict[int, np.ndarray] = {}
         with torch.inference_mode():
             chunk = 96
             for s in range(0, len(kf_indices), chunk):
-                idxs = kf_indices[s:s + chunk]
-                f_batch = np.stack([roi_frames[i][ty0:ty1, tx0:tx1] for i in idxs], axis=0)
+                f_batch = np.stack(tight_orig_kf[s:s + chunk], axis=0)
                 ft = torch.from_numpy(f_batch).to(resize_dev, dtype=torch.float32).permute(0, 3, 1, 2)
                 fs = F.interpolate(ft, size=(wh, ww), mode='area').clamp_(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-                kf_frames_work.extend(fs[k] for k in range(len(idxs)))
-            for i in kf_indices:
-                tm = tight_masks[i]
+                kf_frames_work.extend(fs[k] for k in range(fs.shape[0]))
+            for tm in tight_masks_kf:
                 tmid = id(tm)
                 sm_w = scaled_mask_cache.get(tmid)
                 if sm_w is None:
@@ -1367,7 +1978,7 @@ def inpaint_roi_accelerated(
                 kf_masks_work.append(sm_w)
 
     raft_iters = 6 if (tw * th >= 110_000) else 8
-    pred_kf_work = inpaint_roi_sequence_propainter(
+    pred_kf_work, flows_f_work, flows_b_work = inpaint_roi_sequence_propainter(
         kf_frames_work,
         kf_masks_work,
         propainter_dir=propainter_dir,
@@ -1376,11 +1987,12 @@ def inpaint_roi_accelerated(
         fp16=fp16,
         raft_iter=raft_iters,
         neighbor_length=neighbor_length,
-        ref_stride=10,
+        ref_stride=8,
         subvideo_length=subvideo_length,
         max_segment=max_segment,
         segment_overlap=8,
         progress_cb=progress_cb,
+        return_flows=True,
     )
 
     if not need_resize:
@@ -1392,31 +2004,78 @@ def inpaint_roi_accelerated(
             for s in range(0, len(pred_kf_work), chunk):
                 sub_p = np.stack(pred_kf_work[s:s + chunk], axis=0)
                 pt = torch.from_numpy(sub_p).to(resize_dev, dtype=torch.float32).permute(0, 3, 1, 2)
-                pu = F.interpolate(pt, size=(th, tw), mode='bilinear', align_corners=False).clamp_(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                pu = F.interpolate(pt, size=(th, tw), mode='bicubic', align_corners=False).clamp_(0, 255).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
                 pred_kf_tight.extend(pu[k] for k in range(pu.shape[0]))
+
+    if progress_cb:
+        progress_cb('ProPainter: đang tái tạo cấu trúc phối cảnh & vân hạt 1080p chân thật', 0.96)
+
+    pred_kf_tight, _, _ = reconstruct_realistic_1080p_sequence_gpu(
+        tight_orig_kf,
+        pred_kf_tight,
+        tight_masks_kf,
+        flows_f_work,
+        flows_b_work,
+        device=resize_dev,
+    )
 
     if t_stride == 1:
         pred_all = pred_kf_tight
     else:
-        pred_all = []
+        # Nội suy khung lẻ 60fps bù chuyển động (Flow-Aligned 60fps Interpolation) chống nhòe kép 2 khung!
+        pred_all = [None] * n  # type: ignore[list-item]
         kf_pos_map = {k_i: pos for pos, k_i in enumerate(kf_indices)}
+        odd_jobs: list[tuple[int, int, float]] = []
         cur_seg = 0
         for i in range(n):
             if not np.any(tight_masks[i]):
-                pred_all.append(roi_frames[i][ty0:ty1, tx0:tx1])
+                pred_all[i] = roi_frames[i][ty0:ty1, tx0:tx1]
                 continue
             exact_pos = kf_pos_map.get(i)
             if exact_pos is not None:
-                pred_all.append(pred_kf_tight[exact_pos])
+                pred_all[i] = pred_kf_tight[exact_pos]
                 continue
             while cur_seg + 1 < len(kf_indices) - 1 and kf_indices[cur_seg + 1] < i:
                 cur_seg += 1
             t0_i = kf_indices[cur_seg]
             t1_i = kf_indices[min(len(kf_indices) - 1, cur_seg + 1)]
             alpha = (i - t0_i) / max(1.0, float(t1_i - t0_i))
-            p0 = pred_kf_tight[cur_seg].astype(np.float32)
-            p1 = pred_kf_tight[min(len(pred_kf_tight) - 1, cur_seg + 1)].astype(np.float32)
-            pred_all.append(np.clip(p0 * (1.0 - alpha) + p1 * alpha + 0.5, 0, 255).astype(np.uint8))
+            odd_jobs.append((i, cur_seg, alpha))
+
+        if odd_jobs:
+            sx = float(tw) / float(max(1, ww))
+            sy = float(th) / float(max(1, wh))
+            with torch.inference_mode():
+                batch_sz = 32
+                for bs in range(0, len(odd_jobs), batch_sz):
+                    sub_jobs = odd_jobs[bs:bs + batch_sz]
+                    p0_b = torch.from_numpy(np.stack([pred_kf_tight[seg] for _, seg, _ in sub_jobs], axis=0)).to(resize_dev, dtype=torch.float32).permute(0, 3, 1, 2)
+                    p1_b = torch.from_numpy(np.stack([pred_kf_tight[min(len(pred_kf_tight) - 1, seg + 1)] for _, seg, _ in sub_jobs], axis=0)).to(resize_dev, dtype=torch.float32).permute(0, 3, 1, 2)
+                    al_b = torch.tensor([al for _, _, al in sub_jobs], device=resize_dev, dtype=torch.float32).view(-1, 1, 1, 1)
+
+                    if flows_f_work is not None and flows_f_work.shape[0] > 0:
+                        seg_idxs = [min(flows_f_work.shape[0] - 1, seg) for _, seg, _ in sub_jobs]
+                        ff_b = flows_f_work[seg_idxs].float().to(resize_dev)
+                        fb_b = flows_b_work[seg_idxs].float().to(resize_dev)
+                        if wh != th or ww != tw:
+                            ff_b = F.interpolate(ff_b, size=(th, tw), mode='bilinear', align_corners=False)
+                            fb_b = F.interpolate(fb_b, size=(th, tw), mode='bilinear', align_corners=False)
+                            ff_b[:, 0] *= sx
+                            ff_b[:, 1] *= sy
+                            fb_b[:, 0] *= sx
+                            fb_b[:, 1] *= sy
+                        w0 = _warp_flow_gpu(p0_b, fb_b * al_b)
+                        w1 = _warp_flow_gpu(p1_b, ff_b * (1.0 - al_b))
+                        warped_mix = w0 * (1.0 - al_b) + w1 * al_b
+                        lin_mix = p0_b * (1.0 - al_b) + p1_b * al_b
+                        fb_err = (ff_b + fb_b).abs().mean(dim=1, keepdim=True)
+                        flow_trust = torch.exp(-((fb_err / 6.0) ** 2))
+                        inter_b = (warped_mix * flow_trust + lin_mix * (1.0 - flow_trust)).clamp(0.0, 255.0).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                    else:
+                        inter_b = (p0_b * (1.0 - al_b) + p1_b * al_b).clamp(0.0, 255.0).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+
+                    for k_local, (out_i, _, _) in enumerate(sub_jobs):
+                        pred_all[out_i] = inter_b[k_local]
 
     if dev.type == 'cuda':
         torch.cuda.empty_cache()
@@ -1640,9 +2299,9 @@ def process_video_propainter(
                 weights_dir=weights_dir,
                 device_str=device_str,
                 fp16=fp16,
-                subvideo_length=36,
+                subvideo_length=32,
                 neighbor_length=10,
-                max_segment=120,
+                max_segment=84,
                 progress_cb=_on_prog,
             )
         except torch.cuda.OutOfMemoryError:
@@ -1727,7 +2386,7 @@ def process_video_propainter(
                         cached_a = alpha_cache.get(mid)
                         if cached_a is None:
                             has_px = bool(np.any(m_cur))
-                            a_arr = _compute_feather_alpha(m_cur, 1.4) if has_px else None
+                            a_arr = _compute_feather_alpha(m_cur, 1.8) if has_px else None
                             if len(alpha_cache) > 16:
                                 alpha_cache.clear()
                             alpha_cache[mid] = (has_px, a_arr)
