@@ -442,6 +442,41 @@ class QuietLogger:
         pass
 
 
+class JobLogger(QuietLogger):
+    """Im lặng như QuietLogger nhưng ghi lại lỗi từng mục để báo rõ khi playlist có mục hỏng."""
+
+    def __init__(self, job):
+        self.job = job
+
+    def error(self, msg):
+        msg = str(msg).replace('\x1b[0;31m', '').replace('\x1b[0m', '').removeprefix('ERROR: ').strip()
+        with jobs_lock:
+            errs = self.job.setdefault('_errors', [])
+            if len(errs) < 200:
+                errs.append(msg[:300])
+
+
+if os.name == 'nt':
+    # Windows: antivirus / Explorer tạo thumbnail / trình phát đang mở file sẽ khoá file vài trăm ms
+    # ngay sau khi ffmpeg ghi xong → os.replace(.temp.mp4 → .mp4) báo [WinError 5] Access is denied
+    # hoặc [WinError 32]. Thử lại có giãn cách thay vì làm hỏng cả lượt tải.
+    _os_replace_orig = os.replace
+
+    def _os_replace_retry(src, dst, *args, **kwargs):
+        delay = 0.2
+        for attempt in range(8):
+            try:
+                return _os_replace_orig(src, dst, *args, **kwargs)
+            except PermissionError as e:
+                if attempt == 7 or getattr(e, 'winerror', None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 1.7, 2.0)
+        return None
+
+    os.replace = _os_replace_retry
+
+
 def pick_thumbnail(info):
     if info.get('thumbnail'):
         return info['thumbnail']
@@ -543,11 +578,31 @@ def build_opts(job, options):
         'updatetime': False,
     }
     if options.get('playlist', True):
-        # Video trong playlist được gom vào thư mục mang tên playlist, có số thứ tự
-        opts['outtmpl'] = '%(playlist_title&{:.48s}/|)s%(playlist_index&{:03d} - |)s%(title).64B [%(id).16B].%(ext)s'
+        # Video trong playlist được gom vào thư mục mang tên playlist, có số thứ tự.
+        # Dấu "/" phải nằm NGOÀI trường thay thế: nằm trong thì windowsfilenames đổi thành "⧸"
+        # → không tạo được thư mục, ra tên file kiểu "kelssie3⧸008 - ..." (lỗi WinError 5 khi đổi tên).
+        # Video lẻ (không có playlist_title) rơi về "." = thư mục tải gốc.
+        opts['outtmpl'] = '%(playlist_title&{:.48s}|.)s/%(playlist_index&{:03d} - |)s%(title).64B [%(id)s].%(ext)s'
         items = (options.get('playlist_items') or '').strip()
         if items:
             opts['playlist_items'] = items
+        # Một mục lỗi (video bị chặn/xoá, mạng chập chờn) không được làm hỏng cả playlist hàng trăm video;
+        # nghỉ ngắn giữa các video để TikTok/Facebook không chặn IP vì tải dồn dập.
+        opts['ignoreerrors'] = 'only_download'
+        # Bấm "Thử lại" chỉ tải các mục còn thiếu (file đã đổi tên gọn nên yt-dlp không tự nhận ra)
+        arch_dir = CONFIG_PATH.parent / 'cache' / 'archives'
+        with contextlib.suppress(OSError):
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            key = hashlib.sha1(f'{job.get("url")}|{folder}|{mode}'.encode()).hexdigest()[:16]
+            opts['download_archive'] = str(arch_dir / f'{key}.txt')
+        opts['sleep_interval'] = 1
+        opts['max_sleep_interval'] = 3
+    # Tự thử lại khi mạng chập chờn / máy chủ trả trang chống bot tạm thời
+    opts['retries'] = 10
+    opts['fragment_retries'] = 10
+    opts['extractor_retries'] = 3
+    opts['socket_timeout'] = 30
+    opts['logger'] = JobLogger(job)
 
     if mode == 'audio':
         if audio_format == 'm4a':
@@ -777,8 +832,17 @@ def _run_job(job, options, defer_done=False):
         if job['cancel']:
             update_job(job, status='cancelled', speed=None, eta=None)
             return False
+        with jobs_lock:
+            errs = list(job.get('_errors') or [])
+            n_ok = len(job.get('_files') or {})
         if code:
-            update_job(job, status='error', error='Một số mục tải không thành công', speed=None, eta=None)
+            normalize_downloaded_job_files(job)
+            first = errs[0] if errs else 'không rõ nguyên nhân'
+            if n_ok:
+                msg = f'Đã tải {n_ok} mục, {len(errs) or "một số"} mục lỗi (bỏ qua). Lỗi đầu: {first}'
+            else:
+                msg = f'Không tải được mục nào. Lỗi: {first}'
+            update_job(job, status='error', error=msg[:500], speed=None, eta=None)
             return False
         normalize_downloaded_job_files(job)
         if not defer_done:
