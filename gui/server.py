@@ -2039,17 +2039,30 @@ def shutdown_older_instance(port):
         return False
     for _ in range(30):
         time.sleep(0.2)
-        with socket.socket() as s:
-            if s.connect_ex(('127.0.0.1', port)) != 0:
-                return True
+        if port_free(port):
+            return True
     return False
+
+
+def port_free(port):
+    """Cổng còn trống không (thử giữ cổng, trả lời ngay).
+    Không dùng connect_ex: trên Windows nối vào cổng trống mất ~2 giây mới bị từ chối."""
+    with socket.socket() as s:
+        try:
+            if os.name == 'nt':
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(('127.0.0.1', port))
+        except OSError:
+            return False
+    return True
 
 
 def find_port(start=PORT):
     for port in range(start, start + 20):
-        with socket.socket() as s:
-            if s.connect_ex(('127.0.0.1', port)) != 0:
-                return port, False
+        if port_free(port):
+            return port, False
         ok, running_ver = studio_info(port)
         if ok:
             if running_ver and parse_version(running_ver) < parse_version(STUDIO_VERSION):
@@ -2271,7 +2284,7 @@ def handle_already_running(url, port=PORT, no_window=False, after_update=False):
     chặn tuyệt đối việc nhân đôi cửa sổ phụ sau tự cập nhật (--after-update)."""
     if no_window:
         return
-    tries = 12 if after_update else 5
+    tries = 12 if after_update else 2
     for i in range(tries):
         if focus_existing_window():
             return
@@ -2279,7 +2292,9 @@ def handle_already_running(url, port=PORT, no_window=False, after_update=False):
             time.sleep(0.25)
     if after_update:
         return
-    if not native_window(url, isolated_storage=True, monitor_port=port):
+    # Dùng lại hồ sơ WebView2 chính (đã ấm) khi không bị khóa: hồ sơ tạm mới mất ~15 giây mới hiện cửa sổ.
+    # pick_webview_storage_dir tự chuyển sang thư mục tạm nếu hồ sơ chính đang bị cửa sổ khác giữ.
+    if not native_window(url, isolated_storage=False, monitor_port=port):
         open_window(url)
 
 
@@ -2372,9 +2387,8 @@ def main():
     if after_update:
         # Chờ bản cũ nhả cổng trước khi mở máy chủ mới
         for _ in range(50):
-            with socket.socket() as s:
-                if s.connect_ex(('127.0.0.1', PORT)) != 0:
-                    break
+            if port_free(PORT):
+                break
             time.sleep(0.2)
 
     port, already = find_port()

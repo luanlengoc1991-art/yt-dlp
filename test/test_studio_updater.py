@@ -411,5 +411,30 @@ class TestStudioUpdater(unittest.TestCase):
             self.assertTrue(destroyed)
 
 
+    def test_port_free_answers_fast_and_sees_listener(self):
+        import socket
+        import time as _t
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            busy = listener.getsockname()[1]
+            self.assertFalse(studio_server.port_free(busy))
+        start = _t.perf_counter()
+        self.assertTrue(studio_server.port_free(busy))
+        self.assertLess(_t.perf_counter() - start, 0.5)
+
+    def test_second_launch_reuses_warm_webview_profile(self):
+        native_calls = []
+        with (
+            mock.patch.object(studio_server, 'focus_existing_window', return_value=False),
+            mock.patch.object(studio_server, 'native_window', side_effect=lambda *a, **kw: native_calls.append(kw) or True),
+            mock.patch.object(studio_server, 'open_window'),
+            mock.patch.object(studio_server.time, 'sleep'),
+        ):
+            studio_server.handle_already_running('http://127.0.0.1:8765', no_window=False, after_update=False)
+        self.assertEqual(len(native_calls), 1)
+        self.assertFalse(native_calls[0]['isolated_storage'])
+
+
 if __name__ == '__main__':
     unittest.main()
