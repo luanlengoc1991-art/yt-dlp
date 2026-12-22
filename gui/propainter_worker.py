@@ -45,6 +45,29 @@ def _disk_kernel(radius: int) -> np.ndarray:
     return (xx * xx + yy * yy) <= (r * r)
 
 
+def _keep_text_components(mask: np.ndarray, min_px: int = 14) -> np.ndarray:
+    """Bỏ mảnh nhiễu nhỏ hơn min_px, nhưng giữ mảnh nhỏ nằm sát một nét chữ đã giữ.
+
+    Dấu tiếng Việt (sắc, huyền, ngã, mũ, chấm) là mảnh rời nhỏ hơn ngưỡng nhiễu; bị loại thì
+    còn sót lại sau khi xóa ("Đá Nguyễn"). Lặp vài vòng để bắt cả dấu chồng (ngã trên mũ của "ễ").
+    """
+    lbl, n = ndimage.label(mask)
+    if n == 0:
+        return mask
+    sizes = np.bincount(lbl.ravel())
+    keep = sizes >= min_px
+    keep[0] = False
+    small = sizes >= 3
+    for _ in range(3):
+        near = ndimage.binary_dilation(keep[lbl], structure=_disk_kernel(7))
+        grown = keep | (small & (np.bincount(lbl[near], minlength=n + 1) > 0))
+        grown[0] = False
+        if np.array_equal(grown, keep):
+            break
+        keep = grown
+    return keep[lbl]
+
+
 def _fast_grey_opening_2d(arr: np.ndarray, k: int) -> np.ndarray:
     """Mở hình thái 2D tách chiều O(W*H*k) — khớp 100% với grey_opening 2D O(W*H*k^2), nhanh hơn ~9x."""
     er = ndimage.minimum_filter1d(arr, size=k, axis=0, mode='nearest')
@@ -503,13 +526,27 @@ def _try_build_static_3d_logo_masks(
     # Hạt giống (seeds) bắt buộc khởi phát BÊN TRONG px_box và đứng yên thực sự (loại bỏ hoàn toàn đốm hoa/cây rung nhẹ ven đường)
     in_box_gate = np.zeros((ch, cw), dtype=bool)
     in_box_gate[sy0:sy1, sx0:sx1] = True
-    static_seeds = in_box_gate & (pos_score >= high_th) & (temp_mad <= 13.5) & (temp_iqr <= 24.0)
-    s_lbl, n_sl = ndimage.label(static_seeds)
-    if n_sl > 0:
-        ssz = np.bincount(s_lbl.ravel())
-        skeep = ssz >= 14
-        skeep[0] = False
-        static_seeds = skeep[s_lbl]
+
+    # Logo sáng đứng yên trên nền chuyển động (flycam): nét mảnh khử răng cưa trộn với nền đổi liên tục nên
+    # độ lệch thời gian ở mép nét cao, các cổng ổn định bên dưới loại mất chữ, dấu và hình chim. Ở điểm có logo,
+    # độ sáng thấp (phân vị 10) theo thời gian vẫn cao còn nền thì tối dần, nên top-hat trên ảnh đó tách trọn logo.
+    # Chỉ dùng khi tín hiệu nổi rõ và gọn trong khung, để không kéo nhiễu nền vào mask.
+    persist_seed = np.zeros((ch, cw), dtype=bool)
+    persist_grow = np.zeros((ch, cw), dtype=bool)
+    lum_samples = sample_crops.astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    low_lum = np.percentile(lum_samples, 10, axis=0).astype(np.float32)
+    low_top = low_lum - _fast_grey_opening_2d(low_lum, k_small)
+    low_ref = float(np.percentile(low_top[sy0:sy1, sx0:sx1], 99.5))
+    if low_ref >= 60.0:
+        grow = low_top >= max(low_th, low_ref * 0.3)
+        if float(grow[sy0:sy1, sx0:sx1].mean()) <= 0.35:
+            persist_grow = grow
+            persist_seed = in_box_gate & (low_top >= max(high_th, low_ref * 0.45))
+
+    static_seeds = in_box_gate & (
+        ((pos_score >= high_th) & (temp_mad <= 13.5) & (temp_iqr <= 24.0)) | persist_seed
+    )
+    static_seeds = _keep_text_components(static_seeds)
 
     seeds_sub = static_seeds[sy0:sy1, sx0:sx1]
     n_seed_px = int(seeds_sub.sum())
@@ -539,7 +576,7 @@ def _try_build_static_3d_logo_masks(
     # Lan hysteresis tự mở biên ra toàn vùng [cx0:cx1, cy0:cy1] (+44px ngoài px_box) để bắt trọn chữ 'V', 'S' bị cắt mép.
     # Đặc biệt: xóa tạm khối chữ sáng (bright_core) khỏi med_crop trước khi đóng hình thái (grey_closing 27px)
     # để bắt 100% chóp cánh đen chim hải âu + diềm mờ anti-alias mà KHÔNG BAO GIỜ gộp mảng qua khe mặt đường sạch giữa các dòng!
-    bright_grow = (pos_score >= low_th) & (temp_mad <= 19.0) & (temp_iqr <= 32.0)
+    bright_grow = ((pos_score >= low_th) & (temp_mad <= 19.0) & (temp_iqr <= 32.0)) | persist_grow
     bright_core = ndimage.binary_propagation(static_seeds, mask=bright_grow)
 
     bc_dil = ndimage.binary_dilation(bright_core, structure=_disk_kernel(5))
@@ -585,12 +622,7 @@ def _try_build_static_3d_logo_masks(
     )
     core_ext = ndimage.binary_propagation(bright_core, mask=(bright_core | dark_full | bevel_or_glow))
 
-    lbl, n_comp = ndimage.label(core_ext)
-    if n_comp > 0:
-        csizes = np.bincount(lbl.ravel())
-        ckeep = csizes >= 14
-        ckeep[0] = False
-        core_ext = ckeep[lbl]
+    core_ext = _keep_text_components(core_ext)
     if not np.any(core_ext):
         return None
 
@@ -1503,7 +1535,14 @@ def reconstruct_realistic_1080p_sequence_gpu(
                 sum_sc = (score_f + score_b).clamp_min(1e-5)
                 wf, wb = score_f / sum_sc, score_b / sum_sc
                 donor_hf = (best_f_img - best_f_lp) * (score_f >= score_b).float() + (best_b_img - best_b_lp) * (score_f < score_b).float()
-                donor_combined = (best_f_lp * wf + best_b_lp * wb + donor_hf).clamp(0.0, 255.0)
+                # A donor's low-pass tone comes from another frame and may carry the logo's
+                # soft shadow; trusted everywhere, it left dark seams shaped like the letters
+                # where hops from different frames meet. Keep it only where the forward and
+                # backward donors agree (a real feature passing under the logo); elsewhere
+                # the tone comes from the structure fill and donors lend only texture.
+                donor_lp = best_f_lp * wf + best_b_lp * wb
+                tone = s_lp + (donor_lp - s_lp) * conf_mutual
+                donor_combined = (tone + _gauss_blur_gpu(donor_hf, 0.8)).clamp(0.0, 255.0)
 
                 donor_alpha = _gauss_blur_gpu(torch.maximum(conf_f, conf_b).clamp(0.0, 1.0), 2.0).clamp(0.0, 1.0)
                 composed = donor_combined * donor_alpha + struct_rgb * (1.0 - donor_alpha)

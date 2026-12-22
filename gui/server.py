@@ -823,12 +823,81 @@ def normalize_downloaded_job_files(job):
         update_job(job, title=last_clean_title)
 
 
+def _archive_files_path(opts):
+    arch = opts.get('download_archive')
+    return Path(arch + '.files.json') if arch else None
+
+
+def _remember_archive_files(opts, job):
+    """Ghi lại file cuối cùng của từng video đã tải, để lần sau dán lại link (bị archive bỏ qua) vẫn tìm ra file."""
+    fp = _archive_files_path(opts)
+    if not fp:
+        return
+    with jobs_lock:
+        files = dict(job.get('_files') or {})
+    if not files:
+        return
+    try:
+        known = json.loads(fp.read_text(encoding='utf-8')) if fp.exists() else {}
+    except (OSError, ValueError):
+        known = {}
+    known.update({str(k): v for k, v in files.items()})
+    with contextlib.suppress(OSError):
+        fp.write_text(json.dumps(known, ensure_ascii=False), encoding='utf-8')
+
+
+def _reuse_archived_files(opts, job):
+    """yt-dlp bỏ qua video đã có trong archive nên mục hiện "Hoàn tất" mà không có file (mất nút Xóa logo AI, nâng nét...).
+    File còn trên máy thì gắn lại vào mục; video nào không tìm ra file thì xoá khỏi archive để tải lại.
+    Trả True nếu có video cần tải lại."""
+    arch = opts.get('download_archive')
+    if not arch or not os.path.isfile(arch):
+        return False
+    fp = _archive_files_path(opts)
+    try:
+        known = json.loads(fp.read_text(encoding='utf-8')) if fp and fp.exists() else {}
+    except (OSError, ValueError):
+        known = {}
+    try:
+        lines = Path(arch).read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return False
+    lines = [line for line in lines if line.strip()]
+    keep, alive, dropped = [], {}, False
+    for line in lines:
+        vid = line.split(' ', 1)[1].strip() if ' ' in line else line.strip()
+        path = known.get(vid)
+        if path and os.path.isfile(path):
+            keep.append(line)
+            alive[vid] = path
+        elif path or len(lines) == 1:
+            # File đã bị xoá, hoặc video đơn tải từ bản cũ chưa ghi lại file: tải lại.
+            dropped = True
+        else:
+            # Playlist tải từ bản cũ: không biết file nằm đâu, giữ nguyên để không tải lại cả danh sách.
+            keep.append(line)
+    if alive:
+        with jobs_lock:
+            job['_files'] = dict(alive)
+            if not job.get('filepath'):
+                job['filepath'] = next(iter(alive.values()))
+    if dropped:
+        with contextlib.suppress(OSError):
+            Path(arch).write_text(''.join(l + '\n' for l in keep), encoding='utf-8')
+    return dropped
+
+
 def _run_job(job, options, defer_done=False):
     try:
         opts, folder = build_opts(job, options)
         update_job(job, folder=folder, status='starting')
         with yt_dlp.YoutubeDL(opts) as ydl:
             code = ydl.download([job['url']])
+        with jobs_lock:
+            nothing = not job.get('_files') and not job.get('_errors')
+        if not code and nothing and not job['cancel'] and _reuse_archived_files(opts, job):
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                code = ydl.download([job['url']])
         if job['cancel']:
             update_job(job, status='cancelled', speed=None, eta=None)
             return False
@@ -845,6 +914,7 @@ def _run_job(job, options, defer_done=False):
             update_job(job, status='error', error=msg[:500], speed=None, eta=None)
             return False
         normalize_downloaded_job_files(job)
+        _remember_archive_files(opts, job)
         if not defer_done:
             update_job(job, status='done', percent=100, speed=None, eta=None, stage=None)
         return True

@@ -157,6 +157,81 @@ class TestStrokeMaskAndRoiMath(unittest.TestCase):
         # Frame 18 (blinking logo faded out): mask must be completely empty even though bright roof is still present!
         self.assertEqual(int(masks[18].max()), 0, 'Blinked-off frame should have empty mask despite moving bright roof')
 
+    def _drone_logo_masks(self, alpha):
+        """Masks for a fixed white watermark (per-pixel opacity `alpha`) over flycam ground that slides
+        under it every frame, with the user's box at (80, 80)-(320, 150)."""
+        from scipy import ndimage
+        rng = np.random.default_rng(7)
+        tex = ndimage.gaussian_filter(rng.uniform(0, 1, (200, 1400)), 1.6)
+        tex = (tex - tex.min()) / (tex.max() - tex.min())
+        tex = np.clip((tex - 0.5) * 2.2 + 0.5, 0, 1) * 170.0 + 15.0
+        frames = []
+        for t in range(40):
+            bg = tex[:, t * 23:t * 23 + 400]
+            lum = bg * (1.0 - alpha) + 245.0 * alpha
+            frames.append(np.repeat(np.clip(lum, 0, 255).astype(np.uint8)[:, :, None], 3, axis=2))
+        group = {
+            'roi': (0, 0, 400, 200),
+            't_start': 0.0,
+            't_end': 10.0,
+            'boxes': [{
+                'px_box': (80, 80, 320, 150),
+                'roi': (0, 0, 400, 200),
+                't_start': 0.0,
+                't_end': 10.0,
+                'mode': 'stroke',
+                'sensitivity': 0.55,
+                'dilate_px': 3,
+            }],
+        }
+        return worker.build_temporal_group_masks(frames, group, clip_offset=0.0, fps=30.0)
+
+    @staticmethod
+    def _text_strokes():
+        strokes = np.zeros((200, 400))
+        for x0 in range(110, 290, 22):
+            strokes[118:140, x0:x0 + 3] = 1.0
+        strokes[128:131, 110:290] = 1.0
+        return strokes
+
+    def test_static_logo_over_drone_footage_masks_faint_thin_parts(self):
+        # The word is solid white, but the small bird above it is thin and semi-transparent, so its
+        # pixels follow the moving ground and vary a lot over time. Before the fix those parts never
+        # became seeds and stayed on screen after removal ("Bay cùng em" clip, Dec 2026).
+        from scipy import ndimage
+        bird_lines = np.zeros((200, 400))
+        bird_lines[96:98, 230:290] = 1.0
+        bird_lines[92:100, 258:260] = 1.0
+        alpha = np.maximum(ndimage.gaussian_filter(self._text_strokes(), 0.7),
+                           0.55 * ndimage.gaussian_filter(bird_lines, 0.5))
+        word = alpha >= 0.6
+        bird = bird_lines > 0
+        masks = self._drone_logo_masks(alpha)
+        for idx in (3, 20, 37):
+            m = masks[idx] > 0
+            self.assertTrue(np.all(m[word]), f'frame {idx}: word not fully masked')
+            self.assertGreaterEqual(float(m[bird].mean()), 0.98, f'frame {idx}: faint bird left on screen')
+            far = np.ones_like(m)
+            far[70:160, 60:340] = False
+            self.assertLess(float(m[far].mean()), 0.01, f'frame {idx}: moving ground masked away from the logo')
+
+    def test_static_text_keeps_vietnamese_diacritics(self):
+        # Accents are small marks apart from their letter, and a tilde can sit on top of a
+        # circumflex ("ễ"). They were dropped as noise and stayed on screen ("Đá Nguyễn Realtor").
+        from scipy import ndimage
+        marks = np.zeros((200, 400))
+        marks[113:115, 110:113] = 1.0  # acute over the first letter
+        marks[113:115, 176:179] = 1.0  # circumflex
+        marks[108:110, 175:180] = 1.0  # tilde above the circumflex
+        alpha = np.maximum(ndimage.gaussian_filter(self._text_strokes(), 0.7), ndimage.gaussian_filter(marks, 0.5))
+        masks = self._drone_logo_masks(alpha)
+        for idx in (3, 20, 37):
+            m = masks[idx] > 0
+            for name, ys, xs in (('acute', slice(113, 115), slice(110, 113)),
+                                 ('circumflex', slice(113, 115), slice(176, 179)),
+                                 ('tilde', slice(108, 110), slice(175, 180))):
+                self.assertTrue(np.all(m[ys, xs]), f'frame {idx}: {name} left on screen')
+
     def test_box_mode_masks_entire_selection(self):
         crop = np.zeros((64, 96, 3), dtype=np.uint8)
         mask = worker.extract_stroke_mask(crop, mode='box')
@@ -383,6 +458,41 @@ class TestStudioInpaintIntegration(unittest.TestCase):
             self.assertNotIn('🌊', new_fp.name)
             self.assertNotIn('1K views', new_fp.name)
             self.assertTrue(new_fp.name.startswith('QUẬN NHẤT MỚI'))
+
+    def test_repasted_link_gets_its_files_back_from_the_archive(self):
+        # Pasting a link again: yt-dlp skips it (already in the archive), so the item finished with
+        # no file and lost its "Xóa logo AI" / upscale buttons.
+        with tempfile.TemporaryDirectory() as tmp:
+            arch = Path(tmp) / 'a.txt'
+            video = Path(tmp) / 'Metro.mp4'
+            video.write_bytes(b'v')
+            opts = {'download_archive': str(arch)}
+
+            # Downloaded with this version: the file is remembered and reattached.
+            arch.write_text('youtube abc\n', encoding='utf-8')
+            studio_server._remember_archive_files(opts, {'_files': {'abc': str(video)}})
+            job = {}
+            self.assertFalse(studio_server._reuse_archived_files(opts, job))
+            self.assertEqual(job['_files'], {'abc': str(video)})
+            self.assertEqual(job['filepath'], str(video))
+
+            # The user deleted the file: drop it from the archive so it downloads again.
+            video.unlink()
+            job = {}
+            self.assertTrue(studio_server._reuse_archived_files(opts, job))
+            self.assertEqual(arch.read_text(encoding='utf-8'), '')
+            self.assertNotIn('_files', job)
+
+            # A single video downloaded by an older version (file unknown): download it again.
+            Path(str(arch) + '.files.json').unlink()
+            arch.write_text('youtube old\n', encoding='utf-8')
+            self.assertTrue(studio_server._reuse_archived_files(opts, {}))
+            self.assertEqual(arch.read_text(encoding='utf-8'), '')
+
+            # A playlist from an older version: keep it, never download the whole list again.
+            arch.write_text('youtube p1\nyoutube p2\n', encoding='utf-8')
+            self.assertFalse(studio_server._reuse_archived_files(opts, {}))
+            self.assertEqual(arch.read_text(encoding='utf-8'), 'youtube p1\nyoutube p2\n')
 
 
 if __name__ == '__main__':
