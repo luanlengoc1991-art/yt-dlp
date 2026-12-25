@@ -2319,7 +2319,7 @@ def native_window(url, isolated_storage=False, monitor_port=None, monitor_interv
         webview_dir.mkdir(parents=True, exist_ok=True)
         title = f'yt-dlp Studio {STUDIO_VERSION}'
         win = webview.create_window(title, url, width=1440, height=940, min_size=(960, 640),
-                                    maximized=True, background_color='#0b0d12', text_select=True)
+                                    maximized=True, background_color='#0d1210', text_select=True)
         win_ref[0] = win
         if monitor_port is not None:
             win.events.shown += lambda: threading.Thread(target=_watch_backend, daemon=True).start()
